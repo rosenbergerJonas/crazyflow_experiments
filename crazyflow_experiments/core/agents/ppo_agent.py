@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import Callable
 
 import jax
@@ -13,22 +14,28 @@ from flax.linen.initializers import orthogonal, zeros
 from flax.training import train_state
 from jax import Array
 
+ACTIVATIONS = {"relu": nn.relu, "tanh": nn.tanh}  # Activations of the hidden layers
+
 
 class ActorNet(nn.Module):
     """Class defining the actor-critic model."""
 
     hidden_size: int = 64
     act_dim: int = 4
+    activation: str = "relu"
+    min_logstd: float | None = None
+    """Lower limit of the log standard deviation of the actions, None without limit."""
 
     @nn.compact
     def __call__(self, obs: Array) -> tuple[Array, Array]:
         """Simple MLP model for actor-critic."""
+        activation = ACTIVATIONS[self.activation]
         # Actor mean
         x = obs
         x = nn.Dense(self.hidden_size, kernel_init=orthogonal(), bias_init=zeros)(x)
-        x = nn.relu(x)
+        x = activation(x)
         x = nn.Dense(self.hidden_size, kernel_init=orthogonal(), bias_init=zeros)(x)
-        x = nn.relu(x)
+        x = activation(x)
         mean = nn.Dense(self.act_dim, kernel_init=orthogonal(0.01), bias_init=zeros)(x)
         mean = nn.tanh(mean)
         # Actor logstd
@@ -36,6 +43,8 @@ class ActorNet(nn.Module):
             "actor_logstd", lambda rng, shape: jp.zeros(shape, dtype=jp.float32), (1, self.act_dim)
         )
         logstd = jp.broadcast_to(actor_logstd, (mean.shape[0], self.act_dim))
+        if self.min_logstd is not None:  # Below the limit the learned value gets no gradient
+            logstd = jp.maximum(logstd, self.min_logstd)
 
         return mean, logstd
 
@@ -44,15 +53,17 @@ class CriticNet(nn.Module):
     """Class defining the critic model."""
 
     hidden_size: int = 64
+    activation: str = "relu"
 
     @nn.compact
     def __call__(self, obs: Array) -> Array:
         """Simple MLP model for critic."""
+        activation = ACTIVATIONS[self.activation]
         x = obs
         x = nn.Dense(self.hidden_size, kernel_init=orthogonal(), bias_init=zeros)(x)
-        x = nn.relu(x)
+        x = activation(x)
         x = nn.Dense(self.hidden_size, kernel_init=orthogonal(), bias_init=zeros)(x)
-        x = nn.relu(x)
+        x = activation(x)
         value = nn.Dense(1, kernel_init=orthogonal(1.0), bias_init=zeros)(x)
         return value.squeeze(-1)
 
@@ -84,10 +95,34 @@ class Agent(struct.PyTreeNode):
         actor_lr: float | optax.Schedule = 3e-4,
         critic_lr: float | optax.Schedule = 1e-3,
         init_logstd: float = -1.0,
+        activation: str = "relu",
+        max_grad_norm: float | None = None,
+        min_std: float | None = None,
     ) -> dict:
-        """Initialize the PPO agent's actor and critic networks."""
-        actor = ActorNet(hidden_size=hidden_size, act_dim=act_dim)
-        critic = CriticNet(hidden_size=hidden_size)
+        """Initialize the PPO agent's actor and critic networks.
+
+        Args:
+            key: Random key of the parameter initialization.
+            obs_dim: Size of the flat observation.
+            act_dim: Size of the action.
+            hidden_size: Width of the two hidden layers of both networks.
+            actor_lr: Learning rate or schedule of the actor.
+            critic_lr: Learning rate or schedule of the critic.
+            init_logstd: Initial log standard deviation of the actions.
+            activation: Activation of the hidden layers, one of `ACTIVATIONS`.
+            max_grad_norm: Global norm each network's gradient is clipped to, None to not clip.
+            min_std: Lower limit of the standard deviation of the actions against the collapse of
+                the exploration, None without limit.
+        """
+        if activation not in ACTIVATIONS:
+            raise ValueError(f"activation must be one of {list(ACTIVATIONS)}, got {activation!r}")
+        if min_std is not None and min_std <= 0:
+            raise ValueError(f"min_std must be positive or None, got {min_std}")
+        min_logstd = None if min_std is None else math.log(min_std)
+        actor = ActorNet(
+            hidden_size=hidden_size, act_dim=act_dim, activation=activation, min_logstd=min_logstd
+        )
+        critic = CriticNet(hidden_size=hidden_size, activation=activation)
         k1, k2 = jax.random.split(key)
         dummy_obs = jp.zeros((1, obs_dim), dtype=jp.float32)
         actor_params = actor.init(k1, dummy_obs)
@@ -97,6 +132,9 @@ class Agent(struct.PyTreeNode):
         critic_params = critic.init(k2, dummy_obs)
         actor_tx = optax.adamw(learning_rate=actor_lr, eps=1e-5)
         critic_tx = optax.adamw(learning_rate=critic_lr, eps=1e-5)
+        if max_grad_norm is not None:
+            actor_tx = optax.chain(optax.clip_by_global_norm(max_grad_norm), actor_tx)
+            critic_tx = optax.chain(optax.clip_by_global_norm(max_grad_norm), critic_tx)
         actor_states = train_state.TrainState.create(
             apply_fn=actor.apply, params=actor_params, tx=actor_tx
         )

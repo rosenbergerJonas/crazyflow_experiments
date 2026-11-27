@@ -14,6 +14,7 @@ import jax.numpy as jp
 import numpy as np
 from gymnasium import spaces
 from gymnasium.spaces import flatten_space
+from gymnasium.vector import AutoresetMode
 from gymnasium.vector.utils import batch_space
 from jax import Array
 from scipy.spatial.transform import Rotation as R
@@ -81,6 +82,26 @@ class Wrapper(struct.PyTreeNode):
     def close(self, **kwargs: Any) -> None:
         """Close all environments."""
         return self.base.close(**kwargs)
+
+
+def add_reward_terms(info: dict, **terms: Array) -> dict:
+    """Report reward terms in `info["reward_terms"]`, next to the terms already reported.
+
+    Every wrapper that changes the reward adds its part here under its own name, so the reward of a
+    step can be broken down into its terms for logging. Training code that does not read the terms
+    is unaffected, since XLA removes unused outputs.
+
+    Args:
+        info: Info dict of the step.
+        **terms: Value of each term per environment, as added to the reward.
+
+    Returns:
+        A new info dict with the terms added.
+    """
+    reported = info.get("reward_terms", {})
+    if duplicates := sorted(set(reported) & set(terms)):
+        raise ValueError(f"Reward terms {duplicates} are already reported by another wrapper")
+    return info | {"reward_terms": reported | terms}
 
 
 # region NormAct
@@ -307,13 +328,11 @@ class AngleReward(Wrapper):
             env = env.replace(base=base_env)
             return env, (obs, info)
 
-        def _reward(reward: Array, observations: dict[str, Array]) -> Array:
-            """Additional angular rewards."""
-            return reward - weight * R.from_quat(observations["quat"]).magnitude()
-
         def step(env: AngleReward, actions: Array) -> tuple[AngleReward, tuple[Any, ...]]:
             base_env, (obs, reward, terminated, truncated, info) = env.base.step(env.base, actions)
-            reward = _reward(reward, obs)
+            angle = -weight * R.from_quat(obs["quat"]).magnitude()
+            reward = reward + angle
+            info = add_reward_terms(info, angle=angle)
             env = env.replace(base=base_env)
             return env, (obs, reward, terminated, truncated, info)
 
@@ -433,25 +452,31 @@ class ActionPenalty(Wrapper):
             obs["last_actions"] = env.last_actions
             return env, (obs, info)
 
+        # Environments with SAME_STEP autoreset end an episode and start the next one within a step,
+        # so the done flags of the step mark the worlds whose observation begins a new episode.
+        # The others reset the worlds they marked in the previous step at the start of this one.
+        same_step = getattr(base.unwrapped, "autoreset_mode", None) == AutoresetMode.SAME_STEP
+
         def step(env: ActionPenalty, action: Array) -> tuple[ActionPenalty, tuple[Any, ...]]:
-            # Episodes the base step starts anew, marked by environments that reset in the next step
-            restarted = env.unwrapped._marked_for_reset
+            marked = env.unwrapped._marked_for_reset
             base_env, (obs, reward, terminated, truncated, info) = env.base.step(env.base, action)
             # energy
             action_deviation = action - hover_action
-            reward = reward - jp.sum(act_coefs * (action_deviation**2), axis=-1)
+            magnitude = -jp.sum(act_coefs * (action_deviation**2), axis=-1)
             # smoothness
             action_diff = action - env.last_actions[:, 0, :]
-            reward = reward - jp.sum(d_act_coefs * (action_diff**2), axis=-1)
-            # update action history
-            new_last_actions = jp.roll(env.last_actions, shift=1, axis=1)
-            new_last_actions = new_last_actions.at[:, 0, :].set(action)
-            new_last_actions = jp.where(restarted[:, None, None], last_actions, new_last_actions)
+            rate = -jp.sum(d_act_coefs * (action_diff**2), axis=-1)
+            reward = reward + magnitude + rate
+            info = add_reward_terms(info, action_magnitude=magnitude, action_rate=rate)
+            # update action history, the episodes that start anew begin from init_last_actions
+            final_last_actions = jp.roll(env.last_actions, shift=1, axis=1)
+            final_last_actions = final_last_actions.at[:, 0, :].set(action)
+            started = (terminated | truncated) if same_step else marked
+            new_last_actions = jp.where(started[:, None, None], last_actions, final_last_actions)
             env = env.replace(base=base_env, last_actions=new_last_actions)
-            # flatten action history for observation: (num_envs, num_actions * act_dim)
             obs["last_actions"] = env.last_actions
-            if "final_obs" in info:
-                info["final_obs"]["last_actions"] = env.last_actions
+            if "final_obs" in info:  # The state the ended episodes ended in, before their reset
+                info["final_obs"]["last_actions"] = final_last_actions
             return env, (obs, reward, terminated, truncated, info)
 
         return cls(
