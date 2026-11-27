@@ -1,0 +1,11 @@
+# Third-order filter with the attitude lag, aggressive: the best mean reach of the velocity and the
+# blind policy with less than 1 % crashes of the velocity policy (sweep_filter.py). Acts less often
+# and later, only safe for policies that avoid the obstacles themselves.
+[filter]
+enabled = true
+intervene = true
+order = 3
+alpha1 = 6.0
+alpha2 = 6.0
+alpha3_tau = 3.0
+lag_tau_scale = 0.8

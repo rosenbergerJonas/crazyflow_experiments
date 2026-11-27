@@ -15,7 +15,9 @@ from crazyflow_experiments.safe_reach.config import (  # noqa: E402
     Config,
     load_config,
     overlay_path,
+    override,
     parse,
+    upgrade,
 )
 
 if TYPE_CHECKING:
@@ -112,6 +114,50 @@ def test_overlays_and_overrides_apply_in_order(tmp_path: Path):
     assert from_overlay.drone.dynamics == base.drone.dynamics  # Keys the overlay omits stay
     overridden = load_config(overlay, {"drone.model": base.drone.model})
     assert overridden == base
+
+
+def test_repo_ppo_overlay_switches_the_algorithm():
+    base, repo = load_config(), load_config("ppo_experiment_repo_original")
+    assert repo.ppo.activation == "relu" and not repo.ppo.normalize_advantages
+    assert repo.ppo.gamma == base.ppo.gamma  # Task-specific values stay those of the base
+
+
+@pytest.mark.parametrize("preset", ["filter_f2", "filter_o3", "filter_o3a"])
+def test_filter_presets_enable_the_filter(preset: str):
+    base, config = load_config(), load_config(preset)
+    assert not base.filter.enabled and config.filter.enabled
+    assert config.filter.margin == base.filter.margin  # Presets only change what they name
+
+
+@pytest.mark.parametrize("overlay", ["reward_p0", "reward_p3", "reward_o3", "intervention"])
+def test_reward_overlays_switch_their_term_on(overlay: str):
+    config = load_config(overlay).cbf_reward
+    assert config.violation.weight > 0 or config.intervention.weight > 0
+    assert config.velocity == load_config().cbf_reward.velocity  # The velocity term stays on
+
+
+def test_passive_filter_and_presets_set_whether_the_filter_intervenes():
+    passive = load_config(["filter_o3", "filter_passive"])
+    assert passive.filter.enabled and not passive.filter.intervene
+    assert override(passive, overlays="filter_o3a").filter.intervene  # Presets intervene again
+
+
+def test_upgrade_fills_in_only_keys_added_later():
+    saved = load_config().to_dict()
+    del saved["filter"]["intervene"], saved["cbf_reward"]["violation"]
+    saved["filter"]["alpha1"] = 5.0
+    upgraded = Config.from_dict(upgrade(saved))
+    assert upgraded.filter.intervene and upgraded.cbf_reward.violation.weight == 0.0
+    assert upgraded.filter.alpha1 == 5.0 and "intervene" not in saved["filter"]  # Saved untouched
+    del saved["filter"]["margin"]  # Not a key added later, so it is still missing
+    with pytest.raises(ValueError, match=r"filter\.margin"):
+        Config.from_dict(upgrade(saved))
+
+
+def test_overlay_over_a_loaded_configuration():
+    trained = load_config(overrides={"env.n_obstacles": 12})
+    config = override(trained, {"filter.alpha1": 5.0}, overlays="filter_o3")
+    assert config.env.n_obstacles == 12 and config.filter.enabled and config.filter.alpha1 == 5.0
 
 
 def test_misspelled_override_is_rejected():

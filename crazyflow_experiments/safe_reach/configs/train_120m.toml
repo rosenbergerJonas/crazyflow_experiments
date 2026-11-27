@@ -1,0 +1,3 @@
+# Twice the training steps of the base configuration. The learning rates decay over the whole run.
+[train]
+total_steps = 120_000_000

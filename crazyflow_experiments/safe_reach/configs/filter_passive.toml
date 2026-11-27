@@ -1,0 +1,3 @@
+# Applied after a filter preset: the filter reports what it would do and passes the policy's command
+[filter]
+intervene = false

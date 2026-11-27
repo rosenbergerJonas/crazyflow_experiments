@@ -6,9 +6,9 @@ the table, so a misspelled or missing key fails when the configuration is loaded
 falling back to a default. The values live in `config.toml` only, the dataclasses declare the keys,
 their types and the checks on their values.
 
-Overlays hold the keys a variant of the run changes, e.g. `configs/dual.toml`, and are merged over
-the base file in the order they are given. Overrides are single values under dotted keys such as
-`drone.model`, applied last. They are what the command line passes through fire, e.g.
+Overlays hold the keys a variant of the run changes, e.g. `configs/filter_o3.toml`, and are merged
+over the base file in the order they are given. Overrides are single values under dotted keys such
+as `drone.model`, applied last. They are what the command line passes through fire, e.g.
 `--drone.model cf2x_L250`.
 
 The configuration is hashable, so its sections can be passed to jitted functions as static
@@ -17,6 +17,7 @@ arguments. TOML arrays become tuples for this reason.
 
 from __future__ import annotations
 
+import copy
 import dataclasses
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -27,11 +28,42 @@ import toml
 from crazyflow.dynamics import load_params
 from crazyflow.sim import Dynamics
 
+# The section types are resolved at runtime by `parse`, so they cannot move into TYPE_CHECKING
+from crazyflow_experiments.core.envs.obstacle_reach_env import (  # noqa: TC001
+    ObstacleReachParams,
+    ObstacleReachReward,
+)
+from crazyflow_experiments.safe_reach.cbf.filter import FilterConfig  # noqa: TC001
+from crazyflow_experiments.safe_reach.cbf.reward import CBFRewardConfig  # noqa: TC001
+from crazyflow_experiments.safe_reach.envs import PenaltyConfig  # noqa: TC001
+from crazyflow_experiments.safe_reach.ppo import PPOConfig, TrainConfig  # noqa: TC001
+
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
 BASE_CONFIG = Path(__file__).parent / "config.toml"
 OVERLAY_DIR = Path(__file__).parent / "configs"
+# Keys added after runs were trained, with the value that keeps the behaviour of such a run, in the
+# order they were added. A table is added with all of its keys at the time.
+ADDED_KEYS: dict[str, Any] = {
+    "filter.intervene": True,
+    "cbf_reward.violation": {
+        "weight": 0.0,
+        "order": 2,
+        "acceleration": "predicted",
+        "horizon": 3,
+        "alpha1": 2.0,
+        "alpha2": 2.0,
+        "alpha3_tau": 2.0,
+        "lag_tau_scale": 1.0,
+        "margin": 0.05,
+        "n_constraints": 8,
+        "cap": 0.0,
+    },
+    "cbf_reward.intervention": {"weight": 0.0, "sigma": 1.0},
+    "ppo.min_std": 0.0,
+    "reward.progress": 0.0,
+}
 
 T = TypeVar("T")
 
@@ -56,9 +88,21 @@ class DroneConfig:
 
 @dataclass(frozen=True)
 class Config:
-    """Configuration of a run, one field per table of `config.toml`."""
+    """Configuration of a run, one field per table of `config.toml`.
+
+    The sections are declared next to the code that reads them: the task layout and reward in the
+    environment, the penalties with the wrapper stack, the barrier reward and the safety filter with
+    their wrappers and the training settings with PPO.
+    """
 
     drone: DroneConfig
+    env: ObstacleReachParams
+    reward: ObstacleReachReward
+    penalties: PenaltyConfig
+    cbf_reward: CBFRewardConfig
+    filter: FilterConfig
+    ppo: PPOConfig
+    train: TrainConfig
 
     @classmethod
     def from_dict(cls, table: Mapping[str, Any]) -> Config:
@@ -81,21 +125,65 @@ def load_config(
     """Load the configuration of a run.
 
     Args:
-        overlays: Overlays merged over `config.toml` in the given order. Each is the name of a file in
-            `configs/`, e.g. "dual", or a path to a TOML file.
+        overlays: Overlays merged over `config.toml` in the given order. Each is the name of a file
+            in `configs/`, e.g. "filter_o3", or a path to a TOML file.
         overrides: Single values under dotted keys, e.g. {"drone.model": "cf2x_L250"}, applied after
             the overlays.
 
     Returns:
         The checked configuration.
     """
+    return Config.from_dict(_apply(toml.load(BASE_CONFIG), overlays, overrides))
+
+
+def override(
+    config: Config,
+    overrides: Mapping[str, Any] | None = None,
+    overlays: str | Path | Sequence[str | Path] = (),
+) -> Config:
+    """Change a loaded configuration, e.g. the one saved with a checkpoint.
+
+    Args:
+        config: The configuration to change.
+        overrides: Values under dotted keys, e.g. {"env.n_obstacles": 20}, applied last.
+        overlays: Overlays merged over the configuration in the given order, e.g. "filter_o3".
+
+    Returns:
+        The checked configuration with the overlays and overrides applied.
+    """
+    return Config.from_dict(_apply(config.to_dict(), overlays, overrides))
+
+
+def _apply(
+    table: Mapping[str, Any],
+    overlays: str | Path | Sequence[str | Path],
+    overrides: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    """Merge the overlays in order and then the overrides over a table."""
     if isinstance(overlays, (str, Path)):
         overlays = (overlays,)
-    table = toml.load(BASE_CONFIG)
     for overlay in overlays:
         table = _merge(table, toml.load(overlay_path(overlay)))
-    table = _merge(table, _unflatten(overrides or {}))
-    return Config.from_dict(table)
+    return _merge(table, _unflatten(overrides or {}))
+
+
+def upgrade(table: Mapping[str, Any]) -> dict[str, Any]:
+    """Fill in the keys a configuration saved before they were added lacks, see `ADDED_KEYS`.
+
+    Only missing keys are filled in, so the saved values stay as they are and every other missing
+    or unknown key still fails when the configuration is parsed.
+    """
+    table = copy.deepcopy(dict(table))
+    for dotted, value in ADDED_KEYS.items():
+        *parents, key = dotted.split(".")
+        node = table
+        for parent in parents:
+            node = node.get(parent)
+            if not isinstance(node, dict):
+                break
+        else:
+            node.setdefault(key, copy.deepcopy(value))
+    return table
 
 
 def overlay_path(overlay: str | Path) -> Path:

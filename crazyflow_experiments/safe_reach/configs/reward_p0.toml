@@ -1,0 +1,8 @@
+# Acceleration term next to the velocity term: the order-2 constraints with the acceleration the
+# command settles at (P0), which treats the commanded tilt as reached at once
+[cbf_reward.violation]
+weight = 0.01
+order = 2
+acceleration = "settled"
+alpha1 = 2.0
+alpha2 = 2.0

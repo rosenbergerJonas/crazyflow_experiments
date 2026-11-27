@@ -1,0 +1,11 @@
+# Third-order filter with the attitude lag, conservative: no crash of the blind or the nominal policy
+# (sweep_filter.py). The lag is the model's own, lag scale 1.0, which reaches the goal as often as
+# the sweep's best point at lag scale 0.6 and is safer against bang-bang commands.
+[filter]
+enabled = true
+intervene = true
+order = 3
+alpha1 = 3.0
+alpha2 = 3.0
+alpha3_tau = 2.0
+lag_tau_scale = 1.0

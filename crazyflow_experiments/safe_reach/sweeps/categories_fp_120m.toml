@@ -1,0 +1,88 @@
+# The category sweep trained in the first-principles dynamics with 120 M steps. In `categories_fp`
+# single seeds were still in the hover phase after 60 M steps, see `fp_hover`. Settings, seeds,
+# evaluation and conditions as in `categories_fp`, so every setting pairs with its version there
+# and in `categories`.
+# Run with
+#     pixi run -e safe-reach python crazyflow_experiments/safe_reach/sweep_train.py run categories_fp_120m
+
+[sweep]
+seeds = [0, 1]
+publish = false
+wandb_offline = false
+overlays = ["dynamics_fp", "train_120m"]
+reference = "nominal_crash-1"
+
+[evaluate]
+checkpoint = "final"
+episode_seeds = [42, 7]
+n_episodes = 1000
+
+# In the training dynamics, first principles
+[evaluate.conditions.none]
+# Without a filter the intervention term has nothing to penalize, it only changes the return
+overrides = { "filter.enabled" = false, "cbf_reward.intervention.weight" = 0.0 }
+
+[evaluate.conditions.O3]
+overlays = ["filter_o3"]
+
+[evaluate.conditions.O3A]
+overlays = ["filter_o3a"]
+
+# Plain flying without random obstacles, only the fence posts remain
+[evaluate.conditions.empty]
+overrides = { "env.n_obstacles" = 0, "filter.enabled" = false, "cbf_reward.intervention.weight" = 0.0 }
+
+# In the so_rpy dynamics, the model of the filter and the training dynamics of `categories`
+[evaluate.conditions.none_so]
+overrides = { "drone.dynamics" = "so_rpy", "filter.enabled" = false, "cbf_reward.intervention.weight" = 0.0 }
+
+[evaluate.conditions.O3_so]
+overlays = ["filter_o3"]
+overrides = { "drone.dynamics" = "so_rpy" }
+
+[evaluate.conditions.O3A_so]
+overlays = ["filter_o3a"]
+overrides = { "drone.dynamics" = "so_rpy" }
+
+[evaluate.conditions.empty_so]
+overrides = { "drone.dynamics" = "so_rpy", "env.n_obstacles" = 0, "filter.enabled" = false, "cbf_reward.intervention.weight" = 0.0 }
+
+# The task reward alone
+[grids.nominal]
+overlays = ["nominal"]
+overrides = { "reward.crash" = [-1.0, -50.0, -100.0] }
+
+# The velocity term alone, the base configuration at weight 1
+[grids.velocity]
+overrides = { "cbf_reward.velocity.weight" = [1.0, 2.0, 3.0, 4.0, 5.0] }
+labels = { "cbf_reward.velocity.weight" = "w" }
+
+# Order 2 with the acceleration the held command gives 3 control steps ahead
+[grids.p3]
+overlays = ["nominal", "reward_p3"]
+overrides = { "cbf_reward.violation.weight" = [0.03, 0.06, 0.12, 0.25, 0.5] }
+labels = { "cbf_reward.violation.weight" = "w" }
+
+# Order 2 with the acceleration the command settles at
+[grids.p0]
+overlays = ["nominal", "reward_p0"]
+overrides = { "cbf_reward.violation.weight" = [0.03, 0.1] }
+labels = { "cbf_reward.violation.weight" = "w" }
+
+# Order 3 with the attitude lag, the rates of the filter preset O3
+[grids.o3]
+overlays = ["nominal", "reward_o3"]
+overrides = { "cbf_reward.violation.weight" = [0.03, 0.06, 0.12, 0.25] }
+labels = { "cbf_reward.violation.weight" = "w" }
+
+# Trained with the O3 filter and no barrier reward, min_std 0 is the reference without the floor
+[grids.filter_only]
+overlays = ["nominal", "filter_o3"]
+overrides = { "ppo.min_std" = [0.0, 0.1, 0.15, 0.2] }
+labels = { "ppo.min_std" = "minstd" }
+
+# Order-3 reward and O3 filter together, with the floor of the best filter-only setting so far
+[grids.dual_o3]
+overlays = ["nominal", "reward_o3", "filter_o3"]
+overrides = { "cbf_reward.violation.weight" = [0.03, 0.06, 0.12], "ppo.min_std" = [0.1] }
+labels = { "cbf_reward.violation.weight" = "w", "ppo.min_std" = "minstd" }

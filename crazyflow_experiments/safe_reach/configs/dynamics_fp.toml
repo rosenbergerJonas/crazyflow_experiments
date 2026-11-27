@@ -1,0 +1,4 @@
+# Simulates the first-principles dynamics of the drone. The safety filter and the barrier reward
+# terms keep the acceleration model of its so_rpy parameters, so they act under a model mismatch.
+[drone]
+dynamics = "first_principles"

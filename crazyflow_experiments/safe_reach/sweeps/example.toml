@@ -1,0 +1,34 @@
+# Example of a training sweep, run with
+#     pixi run -e safe-reach python crazyflow_experiments/safe_reach/sweep_train.py run example --dry_run
+# Every setting trains every seed and is evaluated under every condition. Overrides take quoted
+# dotted keys of config.toml.
+
+[sweep]
+seeds = [0, 1, 2]
+publish = false        # true: runs of their own number in saves/safe_reach/, wandb online
+wandb_offline = false  # Unpublished only: offline wandb runs in the results folder, for `wandb sync`
+overlays = []          # Applied to every setting before its own
+reference = "baseline" # The result tables compare every setting with this one
+
+[evaluate]
+checkpoint = "final"   # Or "best", the checkpoint of the best evaluation during training
+episode_seeds = [42, 7]
+n_episodes = 1000
+
+[evaluate.conditions.none]
+# Without a filter the intervention term has nothing to penalize, it only changes the return
+overrides = { "filter.enabled" = false, "cbf_reward.intervention.weight" = 0.0 }
+
+[evaluate.conditions.O3]
+overlays = ["filter_o3"]
+
+[settings.baseline]  # config.toml as it is
+
+[settings.dual_minstd]
+overlays = ["reward_p3", "filter_o3"]
+overrides = { "ppo.min_std" = 0.1 }
+
+# One setting per combination: crash_x_velocity_crash-100_velocity2, ..._crash-250_velocity3
+[grids.crash_x_velocity]
+overrides = { "reward.crash" = [-100.0, -250.0], "cbf_reward.velocity.weight" = [2.0, 3.0] }
+labels = { "cbf_reward.velocity.weight" = "velocity" }  # Default label: the last part of the key

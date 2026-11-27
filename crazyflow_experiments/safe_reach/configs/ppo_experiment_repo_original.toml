@@ -1,0 +1,12 @@
+# PPO algorithm of the repository's figure-8 trainer (figure8/train_ppo.py) on this task: ReLU
+# networks, no gradient clipping, raw advantages, separate learning rates decaying to zero and
+# timeouts treated as terminal. The values tuned for the figure-8 task (gamma, network size,
+# entropy, clip range, epochs) are not taken over, so only the algorithm changes.
+[ppo]
+activation = "relu"
+max_grad_norm = 0.0
+normalize_advantages = false
+bootstrap_truncation = false
+actor_lr = 8e-4
+critic_lr = 5e-3
+lr_end_fraction = 0.0

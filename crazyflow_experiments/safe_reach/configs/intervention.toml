@@ -1,0 +1,4 @@
+# Penalty on the safety filter's correction, combined with a filter preset
+[cbf_reward.intervention]
+weight = 0.1
+sigma = 1.0

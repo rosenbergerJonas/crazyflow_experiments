@@ -1,0 +1,72 @@
+# Why seeds trained in first principles stay in the hover phase: three settings of
+# `categories_fp` whose seeds failed, once with the exploration floor min_std 0.1 and once trained
+# twice as long, 120 M steps. Seeds, evaluation and conditions as in `categories_fp`, so every
+# setting compares with its `categories_fp` version.
+# Run with
+#     pixi run -e safe-reach python crazyflow_experiments/safe_reach/sweep_train.py run fp_hover
+
+[sweep]
+seeds = [0, 1]
+publish = false
+wandb_offline = false
+overlays = ["dynamics_fp"]
+reference = "velocity_w4_minstd0.1"
+
+[evaluate]
+checkpoint = "final"
+episode_seeds = [42, 7]
+n_episodes = 1000
+
+# In the training dynamics, first principles
+[evaluate.conditions.none]
+# Without a filter the intervention term has nothing to penalize, it only changes the return
+overrides = { "filter.enabled" = false, "cbf_reward.intervention.weight" = 0.0 }
+
+[evaluate.conditions.O3]
+overlays = ["filter_o3"]
+
+[evaluate.conditions.O3A]
+overlays = ["filter_o3a"]
+
+# Plain flying without random obstacles, only the fence posts remain
+[evaluate.conditions.empty]
+overrides = { "env.n_obstacles" = 0, "filter.enabled" = false, "cbf_reward.intervention.weight" = 0.0 }
+
+# In the so_rpy dynamics, the model of the filter and the training dynamics of `categories`
+[evaluate.conditions.none_so]
+overrides = { "drone.dynamics" = "so_rpy", "filter.enabled" = false, "cbf_reward.intervention.weight" = 0.0 }
+
+[evaluate.conditions.O3_so]
+overlays = ["filter_o3"]
+overrides = { "drone.dynamics" = "so_rpy" }
+
+[evaluate.conditions.O3A_so]
+overlays = ["filter_o3a"]
+overrides = { "drone.dynamics" = "so_rpy" }
+
+[evaluate.conditions.empty_so]
+overrides = { "drone.dynamics" = "so_rpy", "env.n_obstacles" = 0, "filter.enabled" = false, "cbf_reward.intervention.weight" = 0.0 }
+
+# Exploration floor: the action std does not fall below 0.1
+[settings."velocity_w4_minstd0.1"]
+overrides = { "cbf_reward.velocity.weight" = 4.0, "ppo.min_std" = 0.1 }
+
+[settings."p3_w0.5_minstd0.1"]
+overlays = ["nominal", "reward_p3"]
+overrides = { "cbf_reward.violation.weight" = 0.5, "ppo.min_std" = 0.1 }
+
+[settings."o3_w0.25_minstd0.1"]
+overlays = ["nominal", "reward_o3"]
+overrides = { "cbf_reward.violation.weight" = 0.25, "ppo.min_std" = 0.1 }
+
+# Twice the training steps, without a floor
+[settings.velocity_w4_120M]
+overrides = { "cbf_reward.velocity.weight" = 4.0, "train.total_steps" = 120_000_000 }
+
+[settings."p3_w0.5_120M"]
+overlays = ["nominal", "reward_p3"]
+overrides = { "cbf_reward.violation.weight" = 0.5, "train.total_steps" = 120_000_000 }
+
+[settings."o3_w0.25_120M"]
+overlays = ["nominal", "reward_o3"]
+overrides = { "cbf_reward.violation.weight" = 0.25, "train.total_steps" = 120_000_000 }

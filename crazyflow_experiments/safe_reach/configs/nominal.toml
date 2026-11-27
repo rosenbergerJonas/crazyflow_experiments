@@ -1,0 +1,3 @@
+# Nominal policy: the task reward alone, without any barrier reward term.
+[cbf_reward.velocity]
+weight = 0.0

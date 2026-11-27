@@ -1,0 +1,9 @@
+# Acceleration term next to the velocity term: the order-2 constraints with the acceleration the
+# held command gives 3 control steps ahead through the attitude dynamics (P3)
+[cbf_reward.violation]
+weight = 0.03
+order = 2
+acceleration = "predicted"
+horizon = 3
+alpha1 = 2.0
+alpha2 = 2.0

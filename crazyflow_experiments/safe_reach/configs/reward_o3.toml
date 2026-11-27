@@ -1,0 +1,10 @@
+# Acceleration term next to the velocity term: the order-3 constraints with the attitude lag on the
+# command, with the rates of the filter preset filter_o3, so that its filtered command has no violation
+[cbf_reward.violation]
+weight = 0.03
+order = 3
+acceleration = "settled"
+alpha1 = 3.0
+alpha2 = 3.0
+alpha3_tau = 2.0
+lag_tau_scale = 1.0

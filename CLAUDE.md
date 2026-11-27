@@ -90,6 +90,19 @@ docstring, so only the cases that deviate are listed here.
 - `throw/collect.py` replays the recorded throws through the training checkpoints and writes
   success curves for evaluating recovery rate.
 - `learn2fly/export.py` writes the trained actor as a C header for the onboard firmware.
+- `safe_reach/evaluate.py <run>` and `safe_reach/sim.py <run>` take the run number of a training
+  call, e.g. `2` for `002_velocity`, and the training seed with `--seed`. `--overlays filter_o3`
+  flies the policy with that safety filter, `sim.py --draw_filter` shows what the filter does.
+- `safe_reach/sweep.py` evaluates runs over a grid of dotted overrides into one CSV in
+  `results/safe_reach/sweeps/`, and `safe_reach/sweep_filter.py` is the two-stage sweep that
+  selected the filter presets. Booleans are given to fire as `True` and `False`.
+- `safe_reach/sweep_train.py run <sweep>` trains and evaluates the settings of a sweep file in
+  `safe_reach/sweeps/` (`example.toml` shows the format), each in a process of its own, and continues
+  an interrupted sweep where it stopped. `--dry_run` lists the work first. With `publish = true` every
+  setting is a run of its own number with wandb online; otherwise it trains into
+  `saves/safe_reach/sweeps/<sweep>/<setting>/`, optionally with offline wandb runs. Results, means and
+  a regenerated README (its `## Learnings` kept) go to `results/safe_reach/sweeps/<sweep>/`, and
+  `evaluate.py` and `sim.py` take a setting as `<sweep>/<setting>`.
 
 **Real drone deployment** requires launching in separate terminals first:
 ```bash
@@ -189,7 +202,65 @@ becomes a frozen dataclass whose fields are exactly the table's keys, so unknown
 raise on load and the values live only in the TOML file. Variants of a run are overlay files in
 `safe_reach/configs/` holding just the keys they change, merged over the base in order, and single
 values are overridden with dotted keys, which fire passes through from the command line
-(`--drone.dynamics first_principles`). `Config.flat()` gives the same dotted keys for wandb.
+(`--drone.dynamics first_principles`). `Config.flat()` gives the same dotted keys for wandb. The
+section dataclasses live next to the code that reads them: `[env]` and `[reward]` are
+`ObstacleReachParams` and `ObstacleReachReward` of `core/envs/obstacle_reach_env.py`, `[penalties]`
+is `PenaltyConfig` of `safe_reach/envs.py`, `[cbf_reward]` is `CBFRewardConfig` of
+`safe_reach/cbf/reward.py`, `[filter]` is `FilterConfig` of `safe_reach/cbf/filter.py`.
+
+`ObstacleReachEnv` places random cylinders in a field and fixed fence posts on both sides of it,
+which the drone cannot pass, and resets finished worlds within the step. Every reward term is
+reported per world in `info["reward_terms"]`, and the outcome of each episode (crash cause, whether
+and when it came within `reach_radius` of the goal, smallest clearance, length) in `info["episode"]`,
+valid where an episode ends. Wrappers that change the reward add their terms through
+`core.envs.wrappers.add_reward_terms`, as `AngleReward` and `ActionPenalty` do, so a step's reward is
+always the sum of its reported terms. `safe_reach/envs.py` builds the wrapper stack of the runs.
+`safe_reach/cbf/barrier.py` defines the barrier h = d - (r_obstacle + r_drone + margin) of the
+obstacles once, and every barrier reward term and the safety filter evaluate it with their own
+margin; `CBFReward` adds the barrier reward terms on top of the task reward.
+
+The safety filter works in accelerations. `cbf/model.py` reads the acceleration model from the
+`so_rpy` parameters of the drone, whatever dynamics the simulator integrates, including the
+attitude lag tau = 2 zeta / omega. `cbf/constraints.py` turns the barrier into linear constraints
+n^T a_cmd >= b on the commanded acceleration, of order 2 or of order 3 with the lag, and
+`check_command` rates a command against the K nearest obstacles, the building block of the filter
+and of reward terms on the barrier conditions. `CBFFilter` in `cbf/filter.py` sits directly on the
+environment when `filter.enabled`, solves the 2-D QP of the K constraints exactly by enumerating
+its candidates, adds the floor barrier and reports its activity in `info["filter"]`, which training
+logs as `filter/*` and evaluation per episode. Its rates, margin and lag are array leaves
+(`FilterParams`), so `set_filter_params` changes them without compiling again. The presets F2, O3
+and O3A are overlays in `safe_reach/configs/`, and with `filter.intervene` off the filter only
+reports what it would do.
+
+`CBFReward` in `cbf/reward.py` sits above the filter and adds three terms: the velocity term on
+the state a step ends in, the violation term on the policy's command in the state it is given in
+(order 2 with the settled or the predicted acceleration of `cbf/model.py:predicted_acc`, or order 3,
+whose constraints with the filter's rates the filtered command satisfies), and the intervention
+term on the filter's correction. The four CBF-RL modes (nominal, reward only, filter only, dual)
+are overlay combinations, listed in the safe_reach README.
+
+`safe_reach/ppo.py` holds the PPO algorithm with its `[ppo]` and `[train]` sections:
+`make_train_chunk` compiles `train.log_interval` iterations (rollout, GAE, update) into one jitted
+function that returns only scalar metrics per iteration. Crashes terminate the return, timeouts are
+bootstrapped with the value of `info["final_obs"]` unless `ppo.bootstrap_truncation` is off.
+`ppo.min_std` floors the action noise in the core `ActorNet` (0 = off, the default), against the
+noise collapse that an intervening filter causes in training (safe_reach README).
+`train.py` loops over the chunks, logs every iteration to wandb and to
+`results/safe_reach/<run>/train_s<seed>.parquet`, evaluates every `train.eval_interval` steps and
+keeps the final and the best checkpoint per seed. `runs.py` gives
+every training call a run ID, the next free number and its name (`017_dual_aggr`), shared by the
+wandb runs (`017_dual_aggr_s0`, group `017_dual_aggr`), the checkpoints in
+`saves/safe_reach/<run>/s<seed>[_best].ckpt` and the evaluations in `results/safe_reach/<run>/`.
+`policy.py` saves checkpoints with the full configuration, run ID, wandb run and git commit, and
+loads them back into the training configuration, which overlays and dotted overrides can change
+on purpose. Keys added to the configuration later are listed in `config.ADDED_KEYS` with the value
+that keeps an older run's behaviour, and `config.upgrade` fills them in on loading, so new keys
+need an entry there. `evaluate.py` and `sim.py` take a run by its number and the training seed with
+`--seed`. The settings of a training sweep are runs as well: `runs.toml` in the sweep's results
+folder maps every setting to its run ID, a numbered one when the sweep is published, otherwise
+`sweeps/<sweep>/<setting>`, a folder below `saves/safe_reach/`, and `runs.find_run` resolves
+`<sweep>/<setting>` through it. `sweep_train.py` starts one process per setting, since a single
+process keeps the compiled programs of every setting and runs out of memory.
 
 Experiments that run on hardware follow the same convention, where `controller.py` wraps the trained
 policy, `deploy.py` flies it and `sim.py` runs it in simulation.
@@ -210,7 +281,8 @@ Evaluation scripts and tests that report such an error call these instead of com
 | `crazyflow_experiments/figure8/config.toml` | Crazyflie, controller (`ppo`, `bptt` or `mpc`) and trajectory of the figure-8 flights |
 | `crazyflow_experiments/learn2fly/config.toml` | Crazyflie and trajectory of the reach-position flights, in simulation and with the onboard TD3 policy |
 | `crazyflow_experiments/throw/config.toml` | Drone and control frequency for the throw experiment |
-| `crazyflow_experiments/safe_reach/config.toml` | Drone model and simulator dynamics of the safe reach runs; variants as overlays in `safe_reach/configs/` |
+| `crazyflow_experiments/safe_reach/config.toml` | Drone model and dynamics, obstacle layout and episodes, task reward, penalties, barrier reward terms, safety filter, PPO and training schedule of the safe reach runs; variants and filter presets as overlays in `safe_reach/configs/` |
+| `crazyflow_experiments/safe_reach/sweeps/*.toml` | Training sweeps of `sweep_train.py`: seeds, publishing, evaluation conditions, settings and grids |
 | `crazyflow_experiments/mppi_obstacles/config.toml` | MPPI parameters, cost weights and obstacle layout |
 | `crazyflow_experiments/vision/config.toml` | Drone and manual control interface for camera data collection |
 | `crazyflow_experiments/sysid/config.toml` | Drone as in the sim2real config, controller, origin and trajectory set of the identification flight |

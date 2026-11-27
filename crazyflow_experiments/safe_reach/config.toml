@@ -1,3 +1,106 @@
 [drone]
 model = "cf21B_500" # drone model, selects the physical parameters in crazyflow
 dynamics = "so_rpy" # simulator dynamics, e.g. so_rpy, first_principles, so_rpy_rotor_drag
+
+[env]
+n_obstacles = 10 # randomly placed obstacles
+n_fence_posts = 24 # fixed posts continuing the field on both sides, half per side
+fence_spacing = 0.25 # m between the post axes, the gaps must be narrower than the drone
+n_observed = 3 # nearest obstacles in the observation
+observe_obstacles = true # false trains a blind policy, the obstacles still end the episode
+obstacle_radius = 0.10 # m
+obstacle_height = 3.0 # m
+drone_radius = 0.086 # m, collision sphere of the cf21B_500
+field_min = [-1.5, -0.5] # m, box of the obstacle axes in xy
+field_max = [1.5, 0.5]
+start_min = [-0.5, 0.75, 1.0] # m
+start_max = [0.5, 1.25, 2.0]
+start_speed = 0.5 # m/s, bound of the uniform start velocity per axis
+goal_min = [-0.5, -1.25, 0.5] # m
+goal_max = [0.5, -0.75, 2.5]
+reach_radius = 0.1 # m, an episode counts as reached once it came this close to the goal
+max_episode_time = 6.0 # s
+freq = 50 # Hz, control frequency of the policy
+
+[reward] # task reward terms, a weight of 0 switches a term off
+crash = -1.0 # reward of the step that ends in a crash, replaces the other task terms
+ang_vel = 0.0 # weight of -|angular velocity|^2, 0.01 when used
+progress = 0.0 # per m, weight of the distance to the goal gained in the step, d_before - d_after
+[reward.goal] # weight * exp(-scale * distance)
+weight = 1.0
+scale = 1.3 # 1/m
+[reward.goal_bonus] # weight * exp(-(distance / width)^2)
+weight = 1.0
+width = 0.1 # m
+[reward.proximity] # -weight * sum(max(range - clearance, 0)), weight 0.5 when used
+weight = 0.0
+range = 0.2 # m
+
+[penalties] # on the tilt and on the policy's normalized action [roll, pitch, yaw, thrust]
+angle = 0.08 # weight of -rotation angle in rad
+action_magnitude = [0.0, 0.0, 0.0, 0.0] # weights of -action^2
+action_rate = [0.0, 0.0, 0.0, 0.0] # weights of -(action change)^2
+
+[cbf_reward.velocity] # weight * sum(min(h_dot + alpha * h, 0)) over all obstacles
+weight = 1.0
+alpha = 2.0 # 1/s
+margin = 0.05 # m beyond the contact distance
+
+[cbf_reward.violation] # weight * sum(min(n^T a - b, 0)) of the command over the K nearest obstacles
+weight = 0.0 # variants as overlays reward_p0, reward_p3, reward_o3
+order = 2 # 2: the command acts at once, 3: with the attitude lag tau
+acceleration = "predicted" # order 2: settled (P0) or predicted (P3), order 3: settled
+horizon = 3 # control steps ahead of the predicted acceleration
+alpha1 = 2.0 # 1/s
+alpha2 = 2.0 # 1/s
+alpha3_tau = 2.0 # order 3 only
+lag_tau_scale = 1.0 # order 3 only
+margin = 0.05 # m beyond the contact distance
+n_constraints = 8 # nearest obstacles the command is rated against
+cap = 0.0 # m/s^2, largest violation counted per step, 0 without cap
+
+[cbf_reward.intervention] # weight * (exp(-|filter correction|^2 / sigma^2) - 1), needs a filter
+weight = 0.0
+sigma = 1.0 # m/s^2
+
+[filter] # safety filter on the commands, presets as overlays filter_f2, filter_o3, filter_o3a
+enabled = false
+intervene = true # false: the filter reports what it would do and passes the policy's command
+order = 3 # 2: the command acts at once, 3: with the attitude lag tau
+alpha1 = 3.0 # 1/s, alpha1 and alpha2 only enter through their sum and product
+alpha2 = 3.0 # 1/s
+alpha3_tau = 2.0 # alpha3 * tau, larger relies more on the current tilt, order 3 only
+lag_tau_scale = 1.0 # tau = scale * 2 zeta / omega of the so_rpy attitude model, order 3 only
+margin = 0.05 # m beyond the contact distance
+n_constraints = 8 # nearest obstacles constrained at once
+vertical = "keep_thrust" # keep_thrust or keep_acc_z where the obstacle constraints act
+floor_alpha = 4.0 # 1/s, 0 without floor barrier
+floor_z_min = 0.2 # m, boundary of the floor barrier, below the lowest goal
+
+[ppo] # algorithm and networks
+gamma = 0.98
+gae_lambda = 0.95
+clip_coef = 0.25 # clip range of the probability ratio and of the value update
+ent_coef = 0.002
+vf_coef = 0.5
+update_epochs = 8
+num_minibatches = 16
+actor_lr = 2e-3
+critic_lr = 2e-3
+lr_end_fraction = 0.2 # learning rates decay linearly to this fraction of their initial value
+max_grad_norm = 5.0 # global gradient norm of each network, 0 to not clip
+normalize_advantages = true
+bootstrap_truncation = true # bootstrap timeouts with the value of the final state
+activation = "tanh" # tanh or relu
+hidden_size = 64
+init_logstd = -1.0
+min_std = 0.0 # lower limit of the std of the normalized actions, 0 without limit
+
+[train] # size, length and evaluation schedule of a run
+total_steps = 60_000_000
+num_envs = 4096
+num_steps = 16 # steps per world and iteration
+log_interval = 16 # iterations per compiled chunk, metrics are logged after every chunk
+eval_interval = 5_000_000 # environment steps between evaluations, rounded to whole chunks
+eval_episodes = 1024
+device = "gpu"

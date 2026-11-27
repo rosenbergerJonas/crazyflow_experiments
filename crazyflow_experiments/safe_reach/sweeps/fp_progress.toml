@@ -1,0 +1,92 @@
+# Whether the progress term shortens the hover phase in first principles enough for 60 M steps:
+# the three settings whose seeds stayed in it in `categories_fp`, and the nominal policy to see how
+# much more aggressive the term makes a policy without barrier terms. The same three settings
+# with a larger entropy coefficient instead (default 0.002) test whether a soft push on the
+# exploration noise does what the floor `min_std` of `fp_hover` does. Seeds, evaluation and
+# conditions as in `categories_fp` and `fp_hover`.
+# Run with
+#     pixi run -e safe-reach python crazyflow_experiments/safe_reach/sweep_train.py run fp_progress
+
+[sweep]
+seeds = [0, 1]
+publish = false
+wandb_offline = false
+overlays = ["dynamics_fp"]
+reference = "nominal_progress1"
+
+[evaluate]
+checkpoint = "final"
+episode_seeds = [42, 7]
+n_episodes = 1000
+
+# In the training dynamics, first principles
+[evaluate.conditions.none]
+# Without a filter the intervention term has nothing to penalize, it only changes the return
+overrides = { "filter.enabled" = false, "cbf_reward.intervention.weight" = 0.0 }
+
+[evaluate.conditions.O3]
+overlays = ["filter_o3"]
+
+[evaluate.conditions.O3A]
+overlays = ["filter_o3a"]
+
+# Plain flying without random obstacles, only the fence posts remain
+[evaluate.conditions.empty]
+overrides = { "env.n_obstacles" = 0, "filter.enabled" = false, "cbf_reward.intervention.weight" = 0.0 }
+
+# In the so_rpy dynamics, the model of the filter and the training dynamics of `categories`
+[evaluate.conditions.none_so]
+overrides = { "drone.dynamics" = "so_rpy", "filter.enabled" = false, "cbf_reward.intervention.weight" = 0.0 }
+
+[evaluate.conditions.O3_so]
+overlays = ["filter_o3"]
+overrides = { "drone.dynamics" = "so_rpy" }
+
+[evaluate.conditions.O3A_so]
+overlays = ["filter_o3a"]
+overrides = { "drone.dynamics" = "so_rpy" }
+
+[evaluate.conditions.empty_so]
+overrides = { "drone.dynamics" = "so_rpy", "env.n_obstacles" = 0, "filter.enabled" = false, "cbf_reward.intervention.weight" = 0.0 }
+
+# The task reward alone, crash -1
+[grids.nominal]
+overlays = ["nominal"]
+overrides = { "reward.progress" = [1.0, 3.0, 5.0] }
+
+[grids.velocity]
+overrides = { "cbf_reward.velocity.weight" = [4.0], "reward.progress" = [1.0, 3.0, 5.0] }
+labels = { "cbf_reward.velocity.weight" = "w" }
+
+[grids.p3]
+overlays = ["nominal", "reward_p3"]
+overrides = { "cbf_reward.violation.weight" = [0.5], "reward.progress" = [1.0, 3.0, 5.0] }
+labels = { "cbf_reward.violation.weight" = "w" }
+
+[grids.o3]
+overlays = ["nominal", "reward_o3"]
+overrides = { "cbf_reward.violation.weight" = [0.25], "reward.progress" = [1.0, 3.0, 5.0] }
+labels = { "cbf_reward.violation.weight" = "w" }
+
+# Larger entropy coefficient, without the progress term
+[settings."velocity_w4_ent0.005"]
+overrides = { "cbf_reward.velocity.weight" = 4.0, "ppo.ent_coef" = 0.005 }
+
+[settings."velocity_w4_ent0.01"]
+overrides = { "cbf_reward.velocity.weight" = 4.0, "ppo.ent_coef" = 0.01 }
+
+[settings."p3_w0.5_ent0.005"]
+overlays = ["nominal", "reward_p3"]
+overrides = { "cbf_reward.violation.weight" = 0.5, "ppo.ent_coef" = 0.005 }
+
+[settings."p3_w0.5_ent0.01"]
+overlays = ["nominal", "reward_p3"]
+overrides = { "cbf_reward.violation.weight" = 0.5, "ppo.ent_coef" = 0.01 }
+
+[settings."o3_w0.25_ent0.005"]
+overlays = ["nominal", "reward_o3"]
+overrides = { "cbf_reward.violation.weight" = 0.25, "ppo.ent_coef" = 0.005 }
+
+[settings."o3_w0.25_ent0.01"]
+overlays = ["nominal", "reward_o3"]
+overrides = { "cbf_reward.violation.weight" = 0.25, "ppo.ent_coef" = 0.01 }

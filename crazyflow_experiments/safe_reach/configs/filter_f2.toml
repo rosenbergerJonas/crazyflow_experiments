@@ -1,0 +1,8 @@
+# Second-order filter: the command reaches its acceleration at once. The best mean reach of the
+# velocity and the blind policy without any crash of the blind policy (sweep_filter.py).
+[filter]
+enabled = true
+intervene = true
+order = 2
+alpha1 = 2.5
+alpha2 = 2.5
