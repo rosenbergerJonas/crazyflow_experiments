@@ -20,7 +20,7 @@ every dependency, so each experiment domain has its own environment, defined in 
 | `mppi` | `mppi_obstacles/` |
 | `figure8`, `learn2fly`, `throw` | `figure8/`, `learn2fly/`, `throw/` |
 | `safe-reach` | `safe_reach/` (Pixi environment names cannot contain underscores) |
-| `vision` | `vision/` |
+| `vision` | `vision/`, `vision_obstacles/` |
 | `pybullet`, `l2f`, `flightmare`, `diff-aero`, `aerial-gym` | Baselines for `benchmarks/` and `sim2real/` |
 
 Most scripts document the environment they need in their module docstring, in the form
@@ -143,7 +143,8 @@ crazyflow_experiments/
 ├── safe_reach/      # Goal reaching through obstacles with CBF safety filters and rewards (PPO)
 ├── mppi_obstacles/  # MPPI obstacle avoidance
 ├── racing/          # Trajectory planning & drone racing
-└── vision/          # Vision training, simulation, deployment and scene reconstruction
+├── vision/          # Vision training, simulation, deployment and scene reconstruction
+└── vision_obstacles/ # The vision reach task among randomly placed poles in the splat scene
 ```
 
 ### Shared control and deployment
@@ -261,6 +262,18 @@ folder maps every setting to its run ID, a numbered one when the sweep is publis
 `sweeps/<sweep>/<setting>`, a folder below `saves/safe_reach/`, and `runs.find_run` resolves
 `<sweep>/<setting>` through it. `sweep_train.py` starts one process per setting, since a single
 process keeps the compiled programs of every setting and runs out of memory.
+
+`vision_obstacles/` is the vision reach task of `vision/` with upright poles in the splat scene.
+Its environment `VisionObstacleEnv` lives in `vision_obstacles/env.py` rather than in `core/envs/`,
+so `vision/` and `core/` stay untouched: it derives from `VisionReachEnv` for the constants the
+expert reads, and its `create` is a copy of `VisionReachEnv.create` with the obstacles added. Every
+world draws `ObstacleParams.n_obstacles` poles at each reset, clear of start and goal
+(`obstacles.py`), and touching one ends the episode, decided by the exact distance to the capped
+cylinder, `cylinder_sdf`. The poles are gaussians built once in the pole frame, and
+`env.build_render_fn` appends one block per pole to the scene and moves block k onto pole k of each
+world through the `gaussian_transforms` of `splax.render`. The pole positions stay in the
+environment state as privileged information; the policy sees the poles only in its frames.
+`view.py` flies the expert of `vision/expert.py` among the poles in the splat viewer.
 
 Experiments that run on hardware follow the same convention, where `controller.py` wraps the trained
 policy, `deploy.py` flies it and `sim.py` runs it in simulation.
