@@ -57,7 +57,13 @@ def folders(tmp_path_factory: pytest.TempPathFactory) -> Path:
     patch.setattr(runs, "RECORDINGS_DIR", root / "results")
     patch.setattr(sweep_train, "PLOTS_DIR", root / "plots")
 
-    def command(sweep: str, setting: str, train_policies: bool, device: str) -> list[str]:
+    def command(
+        experiment: sweep_train.Experiment,
+        sweep: str,
+        setting: str,
+        train_policies: bool,
+        device: str,
+    ) -> list[str]:
         """The setting's process with the same folders as this one."""
         code = "\n".join(
             [

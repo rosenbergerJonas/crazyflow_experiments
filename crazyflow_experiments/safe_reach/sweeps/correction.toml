@@ -1,0 +1,28 @@
+# The correction term alone: cbf_reward.intervention penalizes the O3 filter's correction of the
+# policy's command, weight * (exp(-|correction|^2 / sigma^2) - 1) with sigma 1 m/s^2, at most -weight
+# per step. No violation term and no velocity term. For reward only (fraction 0) the filter is
+# passive and the correction is the one it would apply, for dual (fraction 1) the one it applies.
+# Weight 0 is the control: nominal training with a passive filter, and filter only.
+# Compared with the violation weights of floor_fix and weights_large, to test whether the
+# correction term helps beyond the violation term. Run with
+#     pixi run -e safe-reach python crazyflow_experiments/safe_reach/sweep_train.py run correction
+
+[sweep]
+seeds = [0, 1, 2]
+publish = false
+wandb_offline = false
+overlays = ["nominal", "filter_o3", "intervention"]  # The violation weight stays 0 of config.toml
+reference = "corr_c0_frac0_minstd0.1"
+
+[evaluate]
+checkpoint = "final"
+episode_seeds = [42, 7]
+n_episodes = 1000
+
+[evaluate.conditions.none]
+# The filter passive: the policy flies without intervention and the filter reports what it would do
+overrides = { "filter.intervene" = false }
+
+[grids.corr]
+overrides = { "cbf_reward.intervention.weight" = [0.0, 0.25, 0.5, 1.0, 2.0, 4.0], "filter.fraction" = [0.0, 1.0], "ppo.min_std" = [0.1] }
+labels = { "cbf_reward.intervention.weight" = "c", "filter.fraction" = "frac", "ppo.min_std" = "minstd" }

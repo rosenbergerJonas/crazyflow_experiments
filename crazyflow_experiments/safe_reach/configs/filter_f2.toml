@@ -3,6 +3,7 @@
 [filter]
 enabled = true
 intervene = true
+fraction = 1.0 # in every world, also for a policy trained with a share
 order = 2
 alpha1 = 2.5
 alpha2 = 2.5

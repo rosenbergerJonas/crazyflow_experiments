@@ -29,6 +29,7 @@ from crazyflow_experiments.safe_reach.cbf.filter import (  # noqa: E402
     CBFFilter,
     FilterConfig,
     FilterParams,
+    check_flown_fraction,
     filter_command,
     set_filter_params,
     solve_qp,
@@ -43,7 +44,7 @@ from crazyflow_experiments.safe_reach.cbf.model import (  # noqa: E402
     predicted_acc,
     up_axis,
 )
-from crazyflow_experiments.safe_reach.config import load_config  # noqa: E402
+from crazyflow_experiments.safe_reach.config import load_config, override  # noqa: E402
 
 if TYPE_CHECKING:
     from crazyflow_experiments.safe_reach.cbf.model import DroneModel
@@ -359,7 +360,33 @@ def test_new_filter_values_do_not_compile_again(config: Config, model: DroneMode
     assert corrections[0][0] > 0.0 and not np.isclose(corrections[0][0], corrections[1][0])
 
 
+def test_filter_intervenes_only_in_its_share_of_the_worlds(config: Config, model: DroneModel):
+    half = override(config, {"filter.fraction": 0.5})
+    env, filtered = _filtered_env(half, 4)
+    pos, vel = jp.array([[0.0, 0.6, 1.0]] * 4), jp.array([[0.0, -1.5, 0.0]] * 4)  # At the obstacle
+    data = env.data.replace(states=env.data.states.replace(pos=pos[:, None], vel=vel[:, None]))
+    env = env.replace(data=data)
+    filtered = Wrapper.recursive_replace(filtered, data=data)
+    command = jp.tile(jp.array([0.0, 0.0, 0.0, model.thrust_hover]), (4, 1))
+    bare, _ = env.step(env, command)
+    out, (*_, info) = filtered.step(filtered, command)
+    stats = info["filter"]
+    assert np.all(stats["acting"] == 1.0) and np.array_equal(stats["intervening"], [1, 1, 0, 0])
+    same = np.all(np.isclose(out.unwrapped.data.states.vel, bare.data.states.vel), axis=(1, 2))
+    assert np.array_equal(same, [False, False, True, True])  # The passive worlds fly the command
+
+
+def test_evaluation_refuses_a_filter_intervening_in_a_share_of_the_worlds(config: Config):
+    acting = {"filter.enabled": True, "filter.intervene": True}
+    for fraction in (0.0, 1.0):
+        check_flown_fraction(override(config, acting | {"filter.fraction": fraction}).filter)
+    passive = {"filter.enabled": True, "filter.intervene": False, "filter.fraction": 0.5}
+    check_flown_fraction(override(config, passive).filter)  # Reports only, in every world
+    with pytest.raises(ValueError, match="filter.fraction 0.25"):
+        check_flown_fraction(override(config, acting | {"filter.fraction": 0.25}).filter)
+
+
 def test_filter_config_rejects_bad_values(config: Config):
-    for key, value in (("alpha1", 0.0), ("n_constraints", 0), ("margin", -0.1)):
+    for key, value in (("alpha1", 0.0), ("n_constraints", 0), ("margin", -0.1), ("fraction", 1.5)):
         with pytest.raises(ValueError, match=key):
             FilterConfig(**{**config.filter.__dict__, key: value})

@@ -29,7 +29,12 @@ the episode layouts.
 Training runs at about 1.7 million steps per second on a laptop GPU, so a run of 60 million steps
 takes about a minute. wandb shows every reward term (`reward/`), the outcome of the episodes that
 ended (`episode/`), the losses, the action standard deviations and the periodic evaluation
-(`eval/`). The same values are written per seed to `results/safe_reach/<run>/train_s<seed>.parquet`
+(`eval/`). The policies are meant to be safe without a filter at deployment, so the periodic
+evaluation, which also picks the `--best` checkpoint (highest reach, then fewest crashes), flies a
+run trained with a filter with that filter passive: the policy's command passes unchanged, the
+reward terms stay those of training, and `eval/filter_*` reports how often and how strongly the
+filter would have intervened. Before this change (runs up to 024 and the sweeps up to
+`categories_fp_120m`) a filter-trained run was evaluated with its filter intervening. The same values are written per seed to `results/safe_reach/<run>/train_s<seed>.parquet`
 with the step and the wall time, about 100 KB for 60 million steps, so the course of a training can
 be read without wandb. `evaluate.py` flies 1000 fixed episodes and writes the summaries over all,
 blocked and free episodes as JSON and the per-episode table as CSV. `sim.py` opens the viewer, or writes an MP4
@@ -108,6 +113,12 @@ four modes of CBF-RL are overlay combinations:
 
 `filter_passive` after a filter preset keeps the filter from intervening: it reports what it would
 do, so reward-only training can log the filter's activity or penalize it with `intervention`.
+`filter.fraction` (default 1) lets the filter intervene in only that share of the training worlds,
+fixed for the whole run, and stay passive in the others, so a dual policy also learns in the states
+it reaches without the filter. The policy does not observe which kind of world it flies in, and
+`filter/intervening` logs the share. `episode/crash` then counts the crashes of the passive worlds.
+The presets set the fraction back to 1, so `--overlays filter_o3` flies such a policy with the
+filter in every world; a training share goes after the preset as a dotted override.
 
 ## Exploration noise under the filter
 When the filter intervenes during training, the policy's roll and pitch noise keeps falling. After
@@ -122,7 +133,12 @@ diagnostic runs rule out three candidates:
 `ppo.min_std` sets a floor under the standard deviation of every action dimension. It is applied
 where the actions are sampled and where their log probability is evaluated, so the gradient does
 not push the noise below the floor. 0 switches it off and keeps the learned noise unchanged, the
-default.
+default. The learned value itself is held on the floor after every update, so the noise grows again
+when the gradient says so. Runs trained before 2026-12-04 let the value sink just below the floor,
+where it gets no gradient: their noise stayed on the floor from about iteration 40 of 912 on,
+whatever the gradient said, which also holds for the sweep `dual_fraction`. With
+`ppo.min_std_decay` set to `exponential` or `cosine` the floor is not constant but decays over the
+run from the initial noise, exp(`init_logstd`), to `min_std`; `none` keeps it constant.
 
 In the tuning sweep of 2026-11-23 (2 seeds), a floor of 0.05–0.1 stopped the collapse. With O3,
 filter only reached 84.4 % in 2.09 s instead of 75.2 % in 2.36 s, and dual 83.4 % in 2.43 s instead

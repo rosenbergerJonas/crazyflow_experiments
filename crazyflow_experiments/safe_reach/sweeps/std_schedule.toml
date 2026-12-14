@@ -1,0 +1,37 @@
+# A decaying noise floor instead of the constant one. With the floor of 0.1, both reward only and dual
+# pull roll, pitch and thrust noise onto the floor within about 50 of 912 iterations (combined), so
+# the floor sets the noise for the rest of the run. The decay holds it higher early on: from the
+# initial std exp(-1) = 0.37 (33 deg tilt, 31 % of the hover thrust) to 0.1 (9 deg, 8 %) at the end,
+# exponential (above 0.2 for the first 23 % of the run) or cosine (for the first 44 %). The end
+# value equals the constant floor, so only the early phase differs. Question: does more noise early
+# on improve dual without filter, and is a gain specific to dual (reward only as the control)?
+# Violation weight 1 with the correction term (c0.5, the best low-crash trade-off of combined) and
+# without it (c0, the violation term alone as in floor_fix), so the two differ only in the
+# correction term. The grid reach adds violation weight 0.5 alone, a policy that reaches more often
+# and crashes more (weights_large: reward only 7.4 % crash, 86.5 % reach, dual 16 % and 63 %), where
+# dual has the most room to improve. Run with
+#     pixi run -e safe-reach python crazyflow_experiments/safe_reach/sweep_train.py run std_schedule
+
+[sweep]
+seeds = [0, 1, 2]
+publish = false
+wandb_offline = false
+overlays = ["nominal", "reward_o3", "filter_o3", "intervention"]
+reference = "sched_w1_c0.5_minstd0.1_floornone_frac1"
+
+[evaluate]
+checkpoint = "final"
+episode_seeds = [42, 7]  # The episodes of combined
+n_episodes = 1000
+
+[evaluate.conditions.none]
+# The filter passive: the policy flies without intervention and the filter reports what it would do
+overrides = { "filter.intervene" = false }
+
+[grids.sched]
+overrides = { "cbf_reward.violation.weight" = [1.0], "cbf_reward.intervention.weight" = [0.0, 0.5], "ppo.min_std" = [0.1], "ppo.min_std_decay" = ["none", "exponential", "cosine"], "filter.fraction" = [0.0, 1.0] }
+labels = { "cbf_reward.violation.weight" = "w", "cbf_reward.intervention.weight" = "c", "ppo.min_std" = "minstd", "ppo.min_std_decay" = "floor", "filter.fraction" = "frac" }
+
+[grids.reach]
+overrides = { "cbf_reward.violation.weight" = [0.5], "cbf_reward.intervention.weight" = [0.0], "ppo.min_std" = [0.1], "ppo.min_std_decay" = ["none", "exponential", "cosine"], "filter.fraction" = [0.0, 1.0] }
+labels = { "cbf_reward.violation.weight" = "w", "cbf_reward.intervention.weight" = "c", "ppo.min_std" = "minstd", "ppo.min_std_decay" = "floor", "filter.fraction" = "frac" }

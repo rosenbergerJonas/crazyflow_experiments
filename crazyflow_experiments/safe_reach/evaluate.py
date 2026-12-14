@@ -38,7 +38,11 @@ import jax.numpy as jp
 import numpy as np
 import polars as pl
 
-from crazyflow_experiments.safe_reach.cbf.filter import FILTER_STATS, has_filter
+from crazyflow_experiments.safe_reach.cbf.filter import (
+    FILTER_STATS,
+    check_flown_fraction,
+    has_filter,
+)
 from crazyflow_experiments.safe_reach.envs import make_env
 from crazyflow_experiments.safe_reach.policy import load_checkpoint, restore_agent
 from crazyflow_experiments.safe_reach.runs import find_run, results_dir
@@ -346,6 +350,7 @@ def main(
     overlays = (overlays,) if isinstance(overlays, str) else tuple(overlays)
     run = find_run(run)
     config, checkpoint = load_checkpoint(run, seed, best, overrides, overlays)
+    check_flown_fraction(config.filter)
     env = make_env(config, n_episodes, device)
     agent = restore_agent(checkpoint, config, env)
     summaries, table = evaluate(env, agent, agent.actor_states.params, episode_seed)

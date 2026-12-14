@@ -42,7 +42,7 @@ import numpy as np
 from scipy.spatial.transform import Rotation as R
 
 from crazyflow_experiments.core.envs.obstacle_reach_env import draw_post
-from crazyflow_experiments.safe_reach.cbf.filter import has_filter
+from crazyflow_experiments.safe_reach.cbf.filter import check_flown_fraction, has_filter
 from crazyflow_experiments.safe_reach.envs import make_env
 from crazyflow_experiments.safe_reach.policy import load_checkpoint, restore_agent
 from crazyflow_experiments.safe_reach.runs import find_run, results_dir
@@ -163,6 +163,7 @@ def main(
     overlays = (overlays,) if isinstance(overlays, str) else tuple(overlays)
     run = find_run(run)
     config, checkpoint = load_checkpoint(run, seed, best, overrides, overlays)
+    check_flown_fraction(config.filter)
     env = make_env(config, num_envs=1, device=device)
     filtered = has_filter(env)
     if draw_filter and not filtered:

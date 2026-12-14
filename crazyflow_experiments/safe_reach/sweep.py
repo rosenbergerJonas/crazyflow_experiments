@@ -31,7 +31,11 @@ import fire
 import polars as pl
 
 from crazyflow_experiments.safe_reach import RECORDINGS_DIR
-from crazyflow_experiments.safe_reach.cbf.filter import FilterParams, set_filter_params
+from crazyflow_experiments.safe_reach.cbf.filter import (
+    FilterParams,
+    check_flown_fraction,
+    set_filter_params,
+)
 from crazyflow_experiments.safe_reach.cbf.model import drone_model
 from crazyflow_experiments.safe_reach.config import override
 from crazyflow_experiments.safe_reach.envs import make_env
@@ -108,6 +112,7 @@ def evaluate_points(
     rows = []
     for point in points:
         config = override(trained, point)
+        check_flown_fraction(config.filter)
         key = structure(config)
         if key not in compiled:
             env = make_env(config, n_episodes, device)

@@ -20,7 +20,13 @@ from crazyflow_experiments.safe_reach import evaluate, runs, train  # noqa: E402
 from crazyflow_experiments.safe_reach.cbf.filter import FILTER_STATS  # noqa: E402
 from crazyflow_experiments.safe_reach.config import load_config  # noqa: E402
 from crazyflow_experiments.safe_reach.policy import load_checkpoint  # noqa: E402
-from crazyflow_experiments.safe_reach.ppo import make_agent  # noqa: E402
+from crazyflow_experiments.safe_reach.ppo import (  # noqa: E402
+    Rollout,
+    make_agent,
+    min_logstd,
+    num_updates,
+    update_policy,
+)
 from crazyflow_experiments.safe_reach.sim import outcome  # noqa: E402
 
 if TYPE_CHECKING:
@@ -140,6 +146,16 @@ def test_training_with_filter_logs_and_evaluates_its_activity(trained: tuple, fo
     assert all(
         log["reward/cbf_violation"] <= 0 and log["reward/cbf_intervention"] <= 0 for log in logs
     )
+    # The evaluation during training flies the passive filter: it equals evaluate.py with one
+    _, checkpoint = load_checkpoint(2, seed=0)
+    n, seed = SMOKE["train.eval_episodes"], train.EVAL_SEED
+    evaluate.main(2, n_episodes=n, episode_seed=seed, device="cpu", **train.EVAL_OVERRIDES)
+    passive = folders / "results" / run / f"eval_s0_n{n}_seed{seed}_filter.intervene=False.json"
+    with open(passive) as f:
+        expected = json.load(f)["summaries"]["all"]
+    for key in ("crash_rate", "reach_rate", "return", "filter_acting"):
+        # Two separately compiled rollouts sum the float32 rewards in a different order
+        assert np.isclose(checkpoint["metrics"][key], expected[key], rtol=1e-4), key
     # A policy trained without filter is evaluated with one through an overlay
     evaluate.main(1, n_episodes=16, episode_seed=3, device="cpu", overlays="filter_o3")
     with open(folders / "results" / "001_smoke" / "eval_s0_n16_seed3_filter_o3.json") as f:
@@ -165,6 +181,41 @@ def test_min_std_floors_the_noise_of_the_actions():
     unbounded = make_agent(jax.random.key(0), obs_dim=26, act_dim=4, config=load_config())
     (action, _, _), _ = unbounded.sample_action(params, obs, jax.random.key(1))
     assert np.std(np.asarray(action - unbounded.mean_action(params, obs))) < 1e-3
+
+
+def test_noise_on_the_floor_grows_again_when_wide_actions_pay():
+    config = load_config(overrides={"ppo.min_std": 0.05})
+    agent = make_agent(jax.random.key(0), obs_dim=26, act_dim=4, config=config)
+    floor = config.ppo.min_logstd
+    params = agent.actor_states.params
+    params["params"]["actor_logstd"] = jp.full((1, 4), floor)
+    agent = agent.replace(actor_states=agent.actor_states.replace(params=params))
+    obs = jp.zeros((4096, 26))
+    (action, logprob, _), _ = agent.sample_action(params, obs, jax.random.key(1))
+    eps = (action - agent.mean_action(params, obs)) / 0.05
+    wide = jp.sum(eps**2 - 1.0, axis=-1)  # Positive where the action lies far from the mean
+    zeros = jp.zeros((1, 4096))
+
+    def updated_logstd(advantages: jax.Array) -> np.ndarray:
+        rollout = Rollout(
+            obs=obs[None], actions=action[None], logprobs=logprob[None], values=zeros,
+            next_values=zeros, rewards=zeros, terminals=zeros, dones=zeros,
+            advantages=advantages[None], returns=zeros,
+        )  # fmt: skip
+        agent_after, _, _ = update_policy(agent, rollout, jax.random.key(2), config.ppo, floor)
+        return np.asarray(agent_after.actor_states.params["params"]["actor_logstd"])
+
+    assert np.all(updated_logstd(wide) > floor + 0.01)  # Leaves the floor
+    assert np.allclose(updated_logstd(-wide), floor)  # Pushed down, it stays on the floor
+
+
+@pytest.mark.parametrize("decay", ["exponential", "cosine"])
+def test_noise_floor_decays_from_the_initial_std_to_min_std(decay: str):
+    config = load_config(overrides={"ppo.min_std": 0.1, "ppo.min_std_decay": decay})
+    start, end = np.exp(config.ppo.init_logstd), num_updates(config)
+    stds = np.exp([min_logstd(u, config) for u in (0, end // 2, end, 2 * end)])
+    middle = {"exponential": np.sqrt(start * 0.1), "cosine": (start + 0.1) / 2}[decay]
+    assert np.allclose(stds, [start, middle, 0.1, 0.1], rtol=1e-4)
 
 
 def test_blocked_line_and_widest_gap():

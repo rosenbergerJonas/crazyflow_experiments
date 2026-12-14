@@ -5,7 +5,8 @@ training runs in compiled chunks of `train.log_interval` iterations. After every
 of its iterations are logged, one point per iteration: every reward term, the outcome of the
 episodes that ended, the activity of a safety filter, the losses and the action standard
 deviations. Every `train.eval_interval`
-steps the deterministic policy flies a fixed set of episodes, and the checkpoint with the best
+steps the deterministic policy flies a fixed set of episodes without the intervention of a safety
+filter, since the policies are meant to be safe on their own, and the checkpoint with the best
 evaluation is kept next to the final one. All seeds reuse the compiled functions.
 
 Every iteration's metrics and the evaluations are also written per seed to
@@ -37,7 +38,7 @@ import toml
 import wandb
 
 from crazyflow_experiments.safe_reach import MODEL_DIR
-from crazyflow_experiments.safe_reach.config import Config, load_config
+from crazyflow_experiments.safe_reach.config import Config, load_config, override
 from crazyflow_experiments.safe_reach.envs import make_env
 from crazyflow_experiments.safe_reach.evaluate import evaluate
 from crazyflow_experiments.safe_reach.policy import save_checkpoint
@@ -61,6 +62,9 @@ logger = logging.getLogger(__name__)
 
 WANDB_PROJECT = "safe-reach"
 EVAL_SEED = 1_000_000  # Episode seed of the evaluations during training, apart from evaluate.py's
+# Policies are meant to fly without a filter. A passive filter passes the policy's command
+# unchanged and only reports what it would do, so the reward terms stay those of training.
+EVAL_OVERRIDES = {"filter.intervene": False}
 
 
 def iteration_logs(metrics: dict, config: Config, first_update: int) -> list[dict[str, float]]:
@@ -126,7 +130,7 @@ def train_seed(
         run: Run ID.
         seed: Seed of the parameter initialization, the action sampling and the training episodes.
         env: Training environment.
-        eval_env: Evaluation environment, one world per evaluation episode.
+        eval_env: Evaluation environment with a passive filter, one world per evaluation episode.
         template: Agent whose networks and optimizers are reused with fresh parameters.
         train_chunk: The compiled training chunk.
         wandb_run: The wandb run to log to, or None.
@@ -186,9 +190,8 @@ def train_seed(
         history[-1] |= {f"eval/{k}": v for k, v in summary.items()}
         if wandb_run is not None:
             wandb_run.log({f"eval/{k}": v for k, v in summary.items()}, step=step)
-        logger.info(
-            f"seed {seed} eval: crash {summary['crash_rate']:.1%}, reach {summary['reach_rate']:.1%}"
-        )
+        crash, reach = summary["crash_rate"], summary["reach_rate"]
+        logger.info(f"seed {seed} eval: crash {crash:.1%}, reach {reach:.1%}")
         if better(summary, best):
             best = summary
             path = checkpoint_path(run, seed, best=True)
@@ -252,7 +255,7 @@ def main(
 
     train = config.train
     env = make_env(config, train.num_envs, train.device)
-    eval_env = make_env(config, train.eval_episodes, train.device)
+    eval_env = make_env(override(config, EVAL_OVERRIDES), train.eval_episodes, train.device)
     obs_dim, act_dim = env.single_observation_space.shape[0], env.single_action_space.shape[0]
     template = make_agent(jax.random.key(0), obs_dim, act_dim, config)
     train_chunk = make_train_chunk(config)

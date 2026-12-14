@@ -124,7 +124,12 @@ class ViolationTerm:
 
 @dataclass(frozen=True)
 class InterventionTerm:
-    """Reward on the correction of the safety filter. Weight 0 switches it off."""
+    """Reward on the correction of the safety filter. Weight 0 switches it off.
+
+    It rates the correction in every world, also where the filter only reports (without
+    `filter.intervene` or outside `filter.fraction`): there the policy pays for the correction the
+    filter would apply, so all worlds learn the same lesson.
+    """
 
     weight: float
     sigma: float

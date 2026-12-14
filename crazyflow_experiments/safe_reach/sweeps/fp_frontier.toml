@@ -1,0 +1,58 @@
+# The reward-only settings of `frontier` trained in first-principles dynamics instead of so_rpy, with
+# the first four seeds of `frontier`, so every setting compares with its `frontier` version: crash
+# and reach when trained and flown in first principles, and when flown back in so_rpy. The barrier
+# terms and the passive filter keep their so_rpy model. Violation weights 0.5, 0.75 and 1 with
+# correction weights 0, 0.5 and 1 span the trade-off of `frontier`; in first principles they all
+# ended at 4-11 % crash, so the grid continues to w 1.5, 2 and 4 (w2 and w4 with c0 compare with
+# `weights_large`). 120 M steps as in
+# `categories_fp_120m` and `fp_hover`, where first-principles training without a noise floor needed
+# them to leave the hover phase; the training curves show whether fewer steps would do. The
+# two `minstd0` settings repeat w0.5 c1 and w1 c0.5 without the noise floor, since the floor made
+# the barrier-term policies of `fp_hover` more aggressive in first principles.
+# Run with
+#     pixi run -e safe-reach python crazyflow_experiments/safe_reach/sweep_train.py run fp_frontier
+
+[sweep]
+seeds = [0, 1, 2, 3]
+publish = false
+wandb_offline = false
+overlays = ["nominal", "reward_o3", "filter_o3", "intervention", "dynamics_fp", "train_120m"]
+reference = "rew_w1_c0_frac0_minstd0.1"
+
+[evaluate]
+checkpoint = "final"
+episode_seeds = [42, 7]  # The episodes of the earlier sweeps
+n_episodes = 1000
+
+# In the training dynamics, first principles
+[evaluate.conditions.none]
+# The filter passive: the policy flies without intervention and the filter reports what it would do
+overrides = { "filter.intervene" = false }
+
+[evaluate.conditions.empty]
+# No random obstacles, only the fence posts: whether the policy learned to fly to the goal at all
+overrides = { "filter.intervene" = false, "env.n_obstacles" = 0 }
+
+# Back in so_rpy, the dynamics of `frontier`
+[evaluate.conditions.none_so]
+overrides = { "filter.intervene" = false, "drone.dynamics" = "so_rpy" }
+
+[evaluate.conditions.empty_so]
+# Whether the policy stops short of the goal in so_rpy, as earlier first-principles policies did
+overrides = { "filter.intervene" = false, "drone.dynamics" = "so_rpy", "env.n_obstacles" = 0 }
+
+[grids.rew]
+overrides = { "cbf_reward.violation.weight" = [0.5, 0.75, 1.0, 1.5, 2.0, 4.0], "cbf_reward.intervention.weight" = [0.0, 0.5, 1.0], "filter.fraction" = [0.0], "ppo.min_std" = [0.1] }
+labels = { "cbf_reward.violation.weight" = "w", "cbf_reward.intervention.weight" = "c", "filter.fraction" = "frac", "ppo.min_std" = "minstd" }
+
+# The correction term alone, compared with `correction` in so_rpy
+[grids.corr]
+overrides = { "cbf_reward.violation.weight" = [0.0], "cbf_reward.intervention.weight" = [2.0, 4.0], "filter.fraction" = [0.0], "ppo.min_std" = [0.1] }
+labels = { "cbf_reward.violation.weight" = "w", "cbf_reward.intervention.weight" = "c", "filter.fraction" = "frac", "ppo.min_std" = "minstd" }
+
+# The two combined settings without the noise floor, named like the grid
+[settings."rew_w0.5_c1_frac0_minstd0"]
+overrides = { "cbf_reward.violation.weight" = 0.5, "cbf_reward.intervention.weight" = 1.0, "filter.fraction" = 0.0, "ppo.min_std" = 0.0 }
+
+[settings."rew_w1_c0.5_frac0_minstd0"]
+overrides = { "cbf_reward.violation.weight" = 1.0, "cbf_reward.intervention.weight" = 0.5, "filter.fraction" = 0.0, "ppo.min_std" = 0.0 }

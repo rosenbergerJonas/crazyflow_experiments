@@ -142,12 +142,20 @@ def test_passive_filter_and_presets_set_whether_the_filter_intervenes():
     assert override(passive, overlays="filter_o3a").filter.intervene  # Presets intervene again
 
 
+@pytest.mark.parametrize("preset", ["filter_f2", "filter_o3", "filter_o3a"])
+def test_presets_intervene_in_every_world_of_a_policy_trained_with_a_share(preset: str):
+    trained = load_config(overrides={"filter.fraction": 0.25})
+    assert override(trained, overlays=preset).filter.fraction == 1.0
+    assert load_config(preset, {"filter.fraction": 0.25}).filter.fraction == 0.25  # Training grids
+
+
 def test_upgrade_fills_in_only_keys_added_later():
     saved = load_config().to_dict()
-    del saved["filter"]["intervene"], saved["cbf_reward"]["violation"]
+    del saved["filter"]["intervene"], saved["filter"]["fraction"], saved["cbf_reward"]["violation"]
     saved["filter"]["alpha1"] = 5.0
     upgraded = Config.from_dict(upgrade(saved))
     assert upgraded.filter.intervene and upgraded.cbf_reward.violation.weight == 0.0
+    assert upgraded.filter.fraction == 1.0  # Older runs intervened in every world
     assert upgraded.filter.alpha1 == 5.0 and "intervene" not in saved["filter"]  # Saved untouched
     del saved["filter"]["margin"]  # Not a key added later, so it is still missing
     with pytest.raises(ValueError, match=r"filter\.margin"):

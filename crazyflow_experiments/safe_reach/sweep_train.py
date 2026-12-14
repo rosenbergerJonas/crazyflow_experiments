@@ -36,6 +36,11 @@ The results folder `results/safe_reach/sweeps/<sweep>/` holds:
 
 Every setting's own folder holds its rows and the log of its process.
 
+The sweeps of other experiments run on this module too: an `Experiment` tells it how that
+experiment configures, numbers, trains and evaluates its runs and which columns its result tables
+show, and the experiment's own `sweep_train.py` passes it to the commands here, as
+`vision_obstacles/rl/sweep_train.py` does. Without one the commands run safe_reach's sweeps.
+
 Run with
     pixi run -e safe-reach python crazyflow_experiments/safe_reach/sweep_train.py run <sweep>
         [--dry_run] [--workers 1]
@@ -54,6 +59,7 @@ os.environ["SCIPY_ARRAY_API"] = "1"  # Must be set before scipy is imported
 # This process only validates configurations, the GPU memory belongs to the processes it starts
 os.environ.setdefault("XLA_PYTHON_CLIENT_PREALLOCATE", "false")
 
+import functools
 import itertools
 import logging
 import re
@@ -61,10 +67,11 @@ import shutil
 import subprocess
 import sys
 import time
+from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Callable, ClassVar, Literal, override
 
 import fire
 import matplotlib.pyplot as plt
@@ -73,7 +80,8 @@ import polars as pl
 import toml
 
 from crazyflow_experiments.safe_reach import runs, train
-from crazyflow_experiments.safe_reach.config import load_config, override, parse
+from crazyflow_experiments.safe_reach.config import load_config, parse
+from crazyflow_experiments.safe_reach.config import override as override_config
 from crazyflow_experiments.safe_reach.policy import load_checkpoint
 from crazyflow_experiments.safe_reach.ppo import ACTION_NAMES
 from crazyflow_experiments.safe_reach.sweep import evaluate_points
@@ -86,11 +94,205 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-SWEEP_FILES = Path(__file__).parent / "sweeps"
 LEARNINGS = "## Learnings"
-# Durations on the laptop GPU, for the estimate of a dry run: environments and compilation of a
-# training call, one seed of 60 M steps, and one evaluation of a seed under a condition
-SETUP_SECONDS, SEED_SECONDS, EVALUATION_SECONDS = 12.0, 40.0, 4.0
+
+
+# region Experiments
+@dataclass(frozen=True)
+class Column:
+    """A column of the result tables: a mean of the evaluation rows, scaled and rounded."""
+
+    header: str
+    key: str
+    """Column of the evaluation rows."""
+    scale: float = 1.0
+    digits: int = 2
+    optional: bool = False
+    """Shown only where some setting has a value, e.g. the filter activity."""
+
+
+class Experiment(ABC):
+    """What a sweep needs of an experiment: its configuration, runs, training and evaluation.
+
+    A run is identified by the string `new_run` or `sweep_run` returns, which the sweep stores in
+    `runs.toml` and hands back to the other methods.
+    """
+
+    name: ClassVar[str]
+    """Folder of the experiment below the package, e.g. `safe_reach`, also of its plots."""
+    script: ClassVar[Path]
+    """The experiment's sweep script, which runs the `work` of every setting in its process."""
+    crash: ClassVar[str]
+    """Column of the evaluation rows with the crash rate, compared with the reference."""
+    reach: ClassVar[str]
+    """Column with the rate of reaching the goal, listed per seed in `results_mean.csv`."""
+    columns: ClassVar[tuple[Column, ...]]
+    """Columns of the result tables between the crash rates and the training time."""
+    outcome: ClassVar[tuple[Column, ...]]
+    """Columns logged with the crash rate when a setting finishes."""
+    seconds: ClassVar[tuple[float, float, float]]
+    """Durations for the estimate of a dry run: environments and compilation of a training call,
+    the training of one seed, and one evaluation of a seed under a condition."""
+
+    @property
+    def sweep_files(self) -> Path:
+        """Folder of the sweep files, `sweeps/` next to the script."""
+        return self.script.parent / "sweeps"
+
+    @abstractmethod
+    def sweep_dir(self, sweep: str) -> Path:
+        """Results folder of a sweep."""
+
+    @abstractmethod
+    def load_config(self, overlays: Sequence[str], overrides: Mapping[str, Any]) -> Any:
+        """Training configuration with overlays and dotted overrides; it has a `flat()`."""
+
+    @abstractmethod
+    def change_config(
+        self, config: Any, overrides: Mapping[str, Any], overlays: Sequence[str]
+    ) -> Any:
+        """A configuration with overlays and then dotted overrides applied."""
+
+    @abstractmethod
+    def new_run(self, config: Any, name: str) -> str:
+        """Claim a numbered run for a setting of a published sweep."""
+
+    @abstractmethod
+    def sweep_run(self, config: Any, sweep: str, setting: str) -> str:
+        """Create the run of a setting of an unpublished sweep, in a folder of the sweep."""
+
+    @abstractmethod
+    def checkpoint_path(self, run: str, seed: int) -> Path:
+        """Final checkpoint of one seed, which marks the seed as trained."""
+
+    @abstractmethod
+    def history_path(self, run: str, seed: int) -> Path:
+        """Training history of one seed, with the columns `step` and `time`."""
+
+    @abstractmethod
+    def train(
+        self,
+        run: str,
+        overlays: Sequence[str],
+        seeds: Sequence[int],
+        wandb_enabled: bool,
+        wandb_offline: bool,
+        wandb_dir: Path | None,
+        tags: Sequence[str],
+        overrides: Mapping[str, Any],
+    ) -> None:
+        """Train seeds of a setting into its existing run."""
+
+    @abstractmethod
+    def evaluate(
+        self, run: str, variant: Variant, seed: int, options: EvaluateOptions, device: str
+    ) -> list[dict[str, Any]]:
+        """Evaluate one seed under a condition, one row per episode seed.
+
+        Every row holds `run`, `seed`, `episode_seed` and `episodes` and the metrics.
+        """
+
+    @abstractmethod
+    def load_checkpoint(self, run: str, seed: int, best: bool) -> tuple[Any, dict]:
+        """Training configuration and checkpoint of one seed."""
+
+
+class SafeReach(Experiment):
+    """The safe reach runs: `config.toml` of this folder, `runs.py`, `train.py`, `sweep.py`."""
+
+    name = "safe_reach"
+    script = Path(__file__)
+    crash, reach = "crash_rate", "reach_rate"
+    columns = (
+        Column("Reach [%]", "reach_rate", 100, 1),
+        Column("t [s]", "reach_time_median", 1, 2),
+        Column("Tilt p99 [°]", "max_tilt_deg_p99", 1, 0),
+        Column("Speed p99 [m/s]", "max_speed_p99", 1, 2),
+        Column("Std roll", "std_roll", 1, 3),
+        Column("Std thrust", "std_thrust", 1, 3),
+        Column("Acting [%]", "filter_acting", 100, 1, optional=True),
+    )
+    outcome = (Column("reach [%]", "reach_rate", 100, 1), Column("t [s]", "reach_time_median"))
+    # On the laptop GPU, with seeds of 60 M steps
+    seconds = (12.0, 40.0, 4.0)
+
+    @override
+    def sweep_dir(self, sweep: str) -> Path:
+        return runs.sweep_dir(sweep)
+
+    @override
+    def load_config(self, overlays: Sequence[str], overrides: Mapping[str, Any]) -> Config:
+        return load_config(overlays, overrides)
+
+    @override
+    def change_config(
+        self, config: Config, overrides: Mapping[str, Any], overlays: Sequence[str]
+    ) -> Config:
+        return override_config(config, overrides, overlays)
+
+    @override
+    def new_run(self, config: Config, name: str) -> str:
+        return runs.new_run(name)
+
+    @override
+    def sweep_run(self, config: Config, sweep: str, setting: str) -> str:
+        run = runs.sweep_run(sweep, setting)
+        (runs.MODEL_DIR / run).mkdir(parents=True, exist_ok=True)
+        return run
+
+    @override
+    def checkpoint_path(self, run: str, seed: int) -> Path:
+        return runs.checkpoint_path(run, seed)
+
+    @override
+    def history_path(self, run: str, seed: int) -> Path:
+        return runs.results_dir(run) / f"train_s{seed}.parquet"
+
+    @override
+    def train(
+        self,
+        run: str,
+        overlays: Sequence[str],
+        seeds: Sequence[int],
+        wandb_enabled: bool,
+        wandb_offline: bool,
+        wandb_dir: Path | None,
+        tags: Sequence[str],
+        overrides: Mapping[str, Any],
+    ) -> None:
+        train.main(
+            run=run,
+            overlays=overlays,
+            seeds=seeds,
+            wandb_enabled=wandb_enabled,
+            wandb_offline=wandb_offline,
+            wandb_dir=wandb_dir,
+            tags=tags,
+            **overrides,
+        )
+
+    @override
+    def evaluate(
+        self, run: str, variant: Variant, seed: int, options: EvaluateOptions, device: str
+    ) -> list[dict[str, Any]]:
+        best = options.checkpoint == "best"
+        return evaluate_points(
+            run,
+            [variant.overrides],
+            seed,
+            best,
+            variant.overlays,
+            options.episode_seeds,
+            options.n_episodes,
+            device,
+        )
+
+    @override
+    def load_checkpoint(self, run: str, seed: int, best: bool) -> tuple[Config, dict]:
+        return load_checkpoint(run, seed, best)
+
+
+SAFE_REACH = SafeReach()
 
 
 # region Definition
@@ -146,42 +348,46 @@ class Sweep:
     evaluate: EvaluateOptions
     conditions: dict[str, Variant]
     settings: dict[str, Variant]
+    experiment: Experiment
 
     @property
     def folder(self) -> Path:
         """Results folder of the sweep."""
-        return runs.sweep_dir(self.name)
+        return self.experiment.sweep_dir(self.name)
 
     def overlays(self, setting: str) -> tuple[str, ...]:
         """Overlays of a setting, those of the sweep first."""
         return self.options.overlays + self.settings[setting].overlays
 
-    def config(self, setting: str) -> Config:
+    def config(self, setting: str) -> Any:
         """Training configuration of a setting."""
-        return load_config(self.overlays(setting), self.settings[setting].overrides)
+        return self.experiment.load_config(self.overlays(setting), self.settings[setting].overrides)
 
 
-def sweep_file(sweep: str | Path) -> Path:
-    """Locate a sweep given by its name in `sweeps/` or as a path to a TOML file."""
+def sweep_file(sweep: str | Path, experiment: Experiment = SAFE_REACH) -> Path:
+    """Locate a sweep by its name in the experiment's `sweeps/` or by the path to a TOML file."""
     path = Path(sweep)
     if path.suffix != ".toml":
-        path = SWEEP_FILES / f"{sweep}.toml"
+        path = experiment.sweep_files / f"{sweep}.toml"
     if not path.is_file():
         raise FileNotFoundError(f"No sweep file at {path}")
     return path
 
 
-def load_sweep(sweep: str | Path, name: str | None = None) -> Sweep:
+def load_sweep(
+    sweep: str | Path, name: str | None = None, experiment: Experiment = SAFE_REACH
+) -> Sweep:
     """Read a sweep file and check every setting and condition by building its configuration.
 
     Args:
-        sweep: Name of the sweep in `sweeps/` or path to its file.
+        sweep: Name of the sweep in the experiment's `sweeps/` or path to its file.
         name: Name of the sweep, the file's stem by default.
+        experiment: Experiment the sweep trains.
 
     Returns:
         The sweep.
     """
-    path = sweep_file(sweep)
+    path = sweep_file(sweep, experiment)
     name = path.stem if name is None else name
     table = toml.load(path)
     if unknown := sorted(set(table) - {"sweep", "evaluate", "settings", "grids"}):
@@ -206,12 +412,12 @@ def load_sweep(sweep: str | Path, name: str | None = None) -> Sweep:
             raise ValueError(f"Names consist of letters, digits, '_', '.' and '-', got {label!r}")
     if options.reference not in settings:
         raise ValueError(f"sweep.reference {options.reference!r} is not a setting of {path}")
-    definition = Sweep(name, options, evaluate, conditions, settings)
+    definition = Sweep(name, options, evaluate, conditions, settings, experiment)
     reference = definition.config(options.reference)
     for setting in settings:
         definition.config(setting)  # Raises for unknown overlays, keys and values
     for condition in conditions.values():
-        override(reference, condition.overrides, condition.overlays)
+        experiment.change_config(reference, condition.overrides, condition.overlays)
     return definition
 
 
@@ -282,11 +488,11 @@ def claim(sweep: Sweep, setting: str) -> str:
     table = run_table(sweep)
     if setting in table:
         return table[setting]
+    config, experiment = sweep.config(setting), sweep.experiment
     if sweep.options.publish:
-        run = runs.new_run(f"{sweep.name}_{setting}")
+        run = experiment.new_run(config, f"{sweep.name}_{setting}")
     else:
-        run = runs.sweep_run(sweep.name, setting)
-        (runs.MODEL_DIR / run).mkdir(parents=True, exist_ok=True)
+        run = experiment.sweep_run(config, sweep.name, setting)
     sweep.folder.mkdir(parents=True, exist_ok=True)
     with open(sweep.folder / "runs.toml", "w") as f:
         toml.dump(table | {setting: run}, f)
@@ -303,7 +509,7 @@ def trained(sweep: Sweep, setting: str) -> list[int]:
     run = run_table(sweep).get(setting)
     if run is None:
         return []
-    return [s for s in sweep.options.seeds if runs.checkpoint_path(run, s).is_file()]
+    return [s for s in sweep.options.seeds if sweep.experiment.checkpoint_path(run, s).is_file()]
 
 
 def evaluated(sweep: Sweep, setting: str) -> set[tuple[str, int]]:
@@ -335,7 +541,7 @@ def check_unchanged(sweep: Sweep) -> None:
     path = sweep.folder / "sweep.toml"
     if not path.is_file():
         return
-    frozen = load_sweep(path, sweep.name)
+    frozen = load_sweep(path, sweep.name, sweep.experiment)
     if (sweep.options, sweep.evaluate) != (frozen.options, frozen.evaluate):
         raise ValueError(
             f"[sweep] or [evaluate] of {sweep.name} changed since it started, which would mix "
@@ -353,7 +559,13 @@ def check_unchanged(sweep: Sweep) -> None:
 
 
 # region Work of one setting
-def work(sweep: str, setting: str, train_policies: bool = True, device: str = "gpu") -> None:
+def work(
+    sweep: str,
+    setting: str,
+    train_policies: bool = True,
+    device: str = "gpu",
+    experiment: Experiment = SAFE_REACH,
+) -> None:
     """Train the missing seeds of one setting and evaluate the missing conditions.
 
     Runs in a process of its own, started by `run` or `evaluate`, on the definition the sweep
@@ -364,20 +576,21 @@ def work(sweep: str, setting: str, train_policies: bool = True, device: str = "g
         setting: Name of the setting.
         train_policies: Train missing seeds, otherwise only evaluate trained ones.
         device: Device of the evaluations.
+        experiment: Experiment the sweep trains.
     """
-    definition = load_sweep(runs.sweep_dir(sweep) / "sweep.toml", sweep)
+    definition = load_sweep(experiment.sweep_dir(sweep) / "sweep.toml", sweep, experiment)
     options, run = definition.options, run_table(definition)[setting]
     seeds, evaluations = missing(definition, setting)
     if seeds and train_policies:
-        train.main(
-            run=run,
-            overlays=definition.overlays(setting),
-            seeds=seeds,
+        experiment.train(
+            run,
+            definition.overlays(setting),
+            seeds,
             wandb_enabled=options.publish or options.wandb_offline,
             wandb_offline=options.wandb_offline,
             wandb_dir=definition.folder if options.wandb_offline else None,
             tags=(f"sweep:{sweep}",),
-            **definition.settings[setting].overrides,
+            overrides=definition.settings[setting].overrides,
         )
     trained_seeds = set(trained(definition, setting))
     for condition, seed in evaluations:
@@ -394,30 +607,24 @@ def evaluate_condition(
     The rows hold the evaluation summary, the exploration std of every action dimension of the
     checkpoint, floored at `ppo.min_std` as in training, and the training time of the seed.
     """
-    variant, options = sweep.conditions[condition], sweep.evaluate
-    best = options.checkpoint == "best"
-    rows = evaluate_points(
-        run,
-        [variant.overrides],
-        seed,
-        best,
-        variant.overlays,
-        options.episode_seeds,
-        options.n_episodes,
-        device,
-    )
-    config, checkpoint = load_checkpoint(run, seed, best)
+    variant, options, experiment = sweep.conditions[condition], sweep.evaluate, sweep.experiment
+    rows = experiment.evaluate(run, variant, seed, options, device)
+    config, checkpoint = experiment.load_checkpoint(run, seed, options.checkpoint == "best")
     logstd = np.asarray(checkpoint["actor"]["params"]["actor_logstd"]).reshape(-1)
     std = np.maximum(np.exp(logstd), config.ppo.min_std)
-    extra = {"setting": setting, "condition": condition, "train_time": train_time(run, seed)}
+    extra = {
+        "setting": setting,
+        "condition": condition,
+        "train_time": train_time(experiment, run, seed),
+    }
     extra |= {f"std_{name}": float(s) for name, s in zip(ACTION_NAMES, std)}
     # The condition's overrides are its definition, not results
     return [extra | {k: v for k, v in row.items() if k not in variant.overrides} for row in rows]
 
 
-def train_time(run: str, seed: int) -> float:
+def train_time(experiment: Experiment, run: str, seed: int) -> float:
     """Wall time of the training of one seed, from its history, NaN without one."""
-    path = runs.results_dir(run) / f"train_s{seed}.parquet"
+    path = experiment.history_path(run, seed)
     if not path.is_file():
         return float("nan")
     return float(pl.read_parquet(path, columns=["time"])["time"][-1])
@@ -433,7 +640,13 @@ def append_rows(path: Path, rows: Sequence[Mapping[str, Any]]) -> None:
 
 
 # region Running
-def run(sweep: str, dry_run: bool = False, workers: int = 1, device: str = "gpu") -> None:
+def run(
+    sweep: str,
+    dry_run: bool = False,
+    workers: int = 1,
+    device: str = "gpu",
+    experiment: Experiment = SAFE_REACH,
+) -> None:
     """Train and evaluate every setting of a sweep that is not done yet.
 
     Args:
@@ -442,29 +655,33 @@ def run(sweep: str, dry_run: bool = False, workers: int = 1, device: str = "gpu"
         workers: Settings trained at the same time. Two share the GPU about 15 % faster than one
             after the other, at twice the memory.
         device: Device of the evaluations.
+        experiment: Experiment the sweep trains.
     """
-    definition = load_sweep(sweep)
+    definition = load_sweep(sweep, experiment=experiment)
     check_unchanged(definition)
     plan = {setting: missing(definition, setting) for setting in definition.settings}
     logger.info(plan_table(definition, plan))
     if dry_run:
         return
-    _freeze(definition, sweep_file(sweep))
+    _freeze(definition, sweep_file(sweep, experiment))
     pending = [s for s, (seeds, evaluations) in plan.items() if seeds or evaluations]
     _execute(definition, pending, workers, device, train_policies=True)
 
 
-def evaluate(sweep: str, workers: int = 1, device: str = "gpu") -> None:
+def evaluate(
+    sweep: str, workers: int = 1, device: str = "gpu", experiment: Experiment = SAFE_REACH
+) -> None:
     """Evaluate the trained settings of a sweep under conditions they lack, without training.
 
     Args:
         sweep: Name of the sweep in `sweeps/` or path to its file.
         workers: Settings evaluated at the same time.
         device: Device of the evaluations.
+        experiment: Experiment the sweep trains.
     """
-    definition = load_sweep(sweep)
+    definition = load_sweep(sweep, experiment=experiment)
     check_unchanged(definition)
-    _freeze(definition, sweep_file(sweep))
+    _freeze(definition, sweep_file(sweep, experiment))
     pending = []
     for setting in definition.settings:
         seeds, evaluations = missing(definition, setting)
@@ -500,7 +717,7 @@ def _execute(
             folder = sweep.folder / setting
             folder.mkdir(parents=True, exist_ok=True)
             log = open(folder / "log.txt", "a")  # noqa: SIM115, closed when the process ends
-            command = worker_command(sweep.name, setting, train_policies, device)
+            command = worker_command(sweep.experiment, sweep.name, setting, train_policies, device)
             process = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT, env=env)
             running[setting] = (process, log, time.perf_counter())
             logger.info(f"{setting}: started as {run_id}")
@@ -522,24 +739,28 @@ def _execute(
     logger.info(f"{sweep.name}: done, results in {sweep.folder}")
 
 
-def worker_command(sweep: str, setting: str, train_policies: bool, device: str) -> list[str]:
-    """Command of the process that works off one setting, this script's `work`."""
-    command = [sys.executable, str(Path(__file__)), "work", sweep, setting]
+def worker_command(
+    experiment: Experiment, sweep: str, setting: str, train_policies: bool, device: str
+) -> list[str]:
+    """Command of the process that works off one setting, the `work` of the experiment's script."""
+    command = [sys.executable, str(experiment.script), "work", sweep, setting]
     return command + [f"--train_policies={train_policies}", f"--device={device}"]
 
 
 def outcome(sweep: Sweep, setting: str) -> str:
-    """Mean crash rate, reach rate and time to reach of a setting under every condition."""
+    """Mean crash rate and the experiment's outcome columns of a setting under every condition."""
     path = rows_path(sweep, setting)
     if not path.is_file():
         return "no evaluations"
+    experiment = sweep.experiment
+    columns = (Column("crash [%]", experiment.crash, 100, 1), *experiment.outcome)
     rows = pl.read_parquet(path)
     mean = rows.group_by("condition", maintain_order=True).agg(
-        pl.col("crash_rate", "reach_rate", "reach_time_median").mean()
+        pl.col(c.key).mean() for c in columns
     )
     return "  ".join(
-        f"{r['condition']}: crash {r['crash_rate']:.1%} reach {r['reach_rate']:.1%} "
-        f"t {r['reach_time_median']:.2f} s"
+        f"{r['condition']}: "
+        + " ".join(f"{c.header} {_number(r[c.key], c.scale, c.digits)}" for c in columns)
         for r in mean.iter_rows(named=True)
     )
 
@@ -577,10 +798,11 @@ def plan_table(sweep: Sweep, plan: Mapping[str, tuple[list[int], list]]) -> str:
     columns = ["Setting", "Run", "Seeds to train", "Evaluations left", "Overlays"]
     columns.append("Changes to the base")
     rows, seconds = [], 0.0
+    setup_seconds, seed_seconds, evaluation_seconds = sweep.experiment.seconds
     for setting, (seeds, evaluations) in plan.items():
         if seeds:
-            seconds += SETUP_SECONDS + SEED_SECONDS * len(seeds)
-        seconds += EVALUATION_SECONDS * len(evaluations)
+            seconds += setup_seconds + seed_seconds * len(seeds)
+        seconds += evaluation_seconds * len(evaluations)
         rows.append(
             [
                 setting,
@@ -612,13 +834,14 @@ def mode(sweep: Sweep) -> str:
     return "unpublished (sweep folder, no wandb)"
 
 
-def status(sweep: str) -> None:
+def status(sweep: str, experiment: Experiment = SAFE_REACH) -> None:
     """Log the state of every setting of a sweep: its run, trained seeds and evaluations.
 
     Args:
         sweep: Name of the sweep in `sweeps/` or path to its file.
+        experiment: Experiment the sweep trains.
     """
-    definition = load_sweep(sweep)
+    definition = load_sweep(sweep, experiment=experiment)
     table = run_table(definition)
     n_seeds = len(definition.options.seeds)
     n_evaluations = len(definition.conditions) * n_seeds
@@ -671,9 +894,10 @@ def means(sweep: Sweep, rows: pl.DataFrame) -> pl.DataFrame:
     """
     skip = ("seed", "episode_seed", "episodes")
     numeric = [c for c, dtype in rows.schema.items() if dtype.is_numeric() and c not in skip]
+    metrics = ((sweep.experiment.crash, "crash"), (sweep.experiment.reach, "reach"))
     per_seed = [
         pl.col(metric).filter(pl.col("seed") == seed).mean().alias(f"{short}_s{seed}")
-        for metric, short in (("crash_rate", "crash"), ("reach_rate", "reach"))
+        for metric, short in metrics
         for seed in sweep.options.seeds
     ]
     mean = rows.group_by("setting", "condition", maintain_order=True).agg(
@@ -707,7 +931,7 @@ def readme(sweep: Sweep, mean: pl.DataFrame) -> str:
     lines = [
         f"# Sweep {sweep.name}",
         "",
-        f"Generated by `safe_reach/sweep_train.py` from `sweep.toml`, last updated "
+        f"Generated by `{sweep.experiment.name}/sweep_train.py` from `sweep.toml`, last updated "
         f"{datetime.now():%Y-%m-%d %H:%M}. {n_trained} of {len(sweep.settings)} settings trained, "
         f"{done} of {n_evaluations} evaluations done.",
         "",
@@ -718,8 +942,8 @@ def readme(sweep: Sweep, mean: pl.DataFrame) -> str:
         f"- Evaluation of the {evaluation.checkpoint} checkpoint on {evaluation.n_episodes} "
         f"episodes per episode seed {list(evaluation.episode_seeds)}, under {conditions}.",
         "- Every number is the mean over the seeds and episode seeds. *Seeds* lists the crash rate "
-        "of every seed, *Δ ref* the difference of the crash rate to the reference in points, marked "
-        "≈ where it is not larger than the spread between the seeds of either setting.",
+        "of every seed, *Δ ref* the difference of the crash rate to the reference in points, "
+        "marked ≈ where it is not larger than the spread between the seeds of either setting.",
         "",
         "## Settings",
         "",
@@ -765,10 +989,13 @@ def results_table(
         rows = rows.sort(sort, descending=descending, nulls_last=True)
     reference = rows.filter(pl.col("setting") == sweep.options.reference)
     ref = reference.row(0, named=True) if reference.height else None
-    acting = "filter_acting" in rows.columns and rows["filter_acting"].drop_nulls().len() > 0
-    columns = ["Setting", "Crash [%]", "Seeds [%]", "Δ ref", "Reach [%]", "t [s]", "Tilt p99 [°]"]
-    columns += ["Speed p99 [m/s]", "Std roll", "Std thrust"]
-    columns += ["Acting [%]"] if acting else []
+    crash = sweep.experiment.crash
+    shown = [
+        c
+        for c in sweep.experiment.columns
+        if not c.optional or (c.key in rows.columns and rows[c.key].drop_nulls().len() > 0)
+    ]
+    columns = ["Setting", "Crash [%]", "Seeds [%]", "Δ ref", *(c.header for c in shown)]
     columns += ["Train [s]"]
     seeds = [f"crash_s{seed}" for seed in sweep.options.seeds]
     cell_rows = []
@@ -778,23 +1005,17 @@ def results_table(
         elif ref is None:
             delta = "–"
         else:
-            d = r["crash_rate"] - ref["crash_rate"]
+            d = r[crash] - ref[crash]
             close = abs(d) <= max(r["crash_spread"], ref["crash_spread"])
             delta = f"{'≈ ' if close else ''}{100 * d:+.1f}"
         cells = [
             r["setting"],
-            _number(r["crash_rate"], 100, 1),
+            _number(r[crash], 100, 1),
             " / ".join(_number(r[s], 100, 1) for s in seeds),
             delta,
-            _number(r["reach_rate"], 100, 1),
-            _number(r["reach_time_median"], 1, 2),
-            _number(r["max_tilt_deg_p99"], 1, 0),
-            _number(r["max_speed_p99"], 1, 2),
-            _number(r["std_roll"], 1, 3),
-            _number(r["std_thrust"], 1, 3),
+            *(_number(r.get(c.key), c.scale, c.digits) for c in shown),
+            _number(r["train_time"], 1, 0),
         ]
-        cells += [_number(r["filter_acting"], 100, 1)] if acting else []
-        cells.append(_number(r["train_time"], 1, 0))
         cell_rows.append(cells)
     lines = markdown_table(columns, cell_rows, right=range(1, len(columns)))
     if pending := [s for s in sweep.settings if s not in set(rows["setting"])]:
@@ -811,7 +1032,7 @@ def _number(value: float | None, scale: float, digits: int) -> str:
 
 def _changes(sweep: Sweep, setting: str) -> str:
     """Keys in which a setting's configuration differs from the base, as table text."""
-    base = load_config(sweep.options.overlays).flat()
+    base = sweep.experiment.load_config(sweep.options.overlays, {}).flat()
     changed = {k: v for k, v in sweep.config(setting).flat().items() if base.get(k) != v}
     return ", ".join(f"`{k}` {_label(v)}" for k, v in changed.items()) or "–"
 
@@ -829,6 +1050,7 @@ def report(
     sort: str | None = None,
     descending: bool = False,
     plot: str | None = None,
+    experiment: Experiment = SAFE_REACH,
 ) -> None:
     """Log the result tables of a sweep and plot a quantity over the training of every setting.
 
@@ -839,8 +1061,9 @@ def report(
             the settings keep the order of the definition, as in the README.
         descending: Sort from the largest value.
         plot: Column of the training histories to plot, e.g. `policy/std_roll`.
+        experiment: Experiment the sweep trains.
     """
-    definition = load_sweep(sweep)
+    definition = load_sweep(sweep, experiment=experiment)
     rows = collect(definition)
     if rows.is_empty():
         raise ValueError(f"Sweep {definition.name} has no results yet")
@@ -859,8 +1082,7 @@ def plot_history(sweep: Sweep, key: str) -> Path:
     for setting in sweep.settings:
         if setting not in table:
             continue
-        folder = runs.results_dir(table[setting])
-        paths = [folder / f"train_s{s}.parquet" for s in sweep.options.seeds]
+        paths = [sweep.experiment.history_path(table[setting], s) for s in sweep.options.seeds]
         histories = [pl.read_parquet(p) for p in paths if p.is_file()]
         histories = [h.select("step", key) for h in histories if key in h.columns]
         if not histories:
@@ -872,14 +1094,20 @@ def plot_history(sweep: Sweep, key: str) -> Path:
     ax.set_ylabel(key)
     ax.set_title(f"{sweep.name}: {key}, mean over seeds")
     ax.legend(fontsize=7, ncol=2)
-    path = PLOTS_DIR / "safe_reach" / "sweeps" / sweep.name / f"{key.replace('/', '_')}.png"
+    folder = PLOTS_DIR / sweep.experiment.name / "sweeps" / sweep.name
+    path = folder / f"{key.replace('/', '_')}.png"
     path.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(path, dpi=150, bbox_inches="tight")
     plt.close(fig)
     return path
 
 
+def commands(experiment: Experiment) -> dict[str, Callable[..., None]]:
+    """The command line commands of an experiment's sweeps, for `fire`."""
+    functions = (run, evaluate, status, report, work)
+    return {f.__name__: functools.partial(f, experiment=experiment) for f in functions}
+
+
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
-    commands = {"run": run, "evaluate": evaluate, "status": status, "report": report, "work": work}
-    fire.Fire(commands)
+    fire.Fire(commands(SAFE_REACH))

@@ -66,6 +66,7 @@ sigma = 1.0 # m/s^2
 [filter] # safety filter on the commands, presets as overlays filter_f2, filter_o3, filter_o3a
 enabled = false
 intervene = true # false: the filter reports what it would do and passes the policy's command
+fraction = 1.0 # share of the worlds in which it intervenes, the others report only
 order = 3 # 2: the command acts at once, 3: with the attitude lag tau
 alpha1 = 3.0 # 1/s, alpha1 and alpha2 only enter through their sum and product
 alpha2 = 3.0 # 1/s
@@ -95,6 +96,7 @@ activation = "tanh" # tanh or relu
 hidden_size = 64
 init_logstd = -1.0
 min_std = 0.0 # lower limit of the std of the normalized actions, 0 without limit
+min_std_decay = "none" # none, exponential or cosine: the limit decays from exp(init_logstd) to min_std
 
 [train] # size, length and evaluation schedule of a run
 total_steps = 60_000_000

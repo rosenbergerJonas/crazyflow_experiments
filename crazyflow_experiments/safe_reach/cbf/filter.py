@@ -48,7 +48,9 @@ if TYPE_CHECKING:
 
 FEASIBILITY_TOL = 1e-4  # Relative tolerance of the constraints, float32 rounding grows with |a|
 INFEASIBLE_TOL = 1e-3  # m/s^2, violation of the converted command that counts as infeasible
-FILTER_STATS = ("acting", "correction", "infeasible", "floor_active", "conflict", "n_active")
+FILTER_STATS = (
+    "acting", "correction", "infeasible", "floor_active", "conflict", "n_active", "intervening"
+)  # fmt: skip
 
 
 @dataclass(frozen=True)
@@ -58,6 +60,8 @@ class FilterConfig:
     enabled: bool
     intervene: bool
     """Pass the safe command on, or only report what the filter would do and pass the policy's."""
+    fraction: float
+    """Share of the worlds the filter intervenes in when `intervene`; the others only report."""
     order: Literal[2, 3]
     """Order of the obstacle constraints, 3 includes the attitude lag."""
     alpha1: float
@@ -89,6 +93,8 @@ class FilterConfig:
             raise ValueError("filter.margin and filter.floor_alpha must not be negative")
         if self.n_constraints < 1:
             raise ValueError(f"filter.n_constraints must be positive, got {self.n_constraints}")
+        if not 0.0 <= self.fraction <= 1.0:
+            raise ValueError(f"filter.fraction must lie in [0, 1], got {self.fraction}")
 
 
 @struct.dataclass
@@ -98,6 +104,7 @@ class FilterParams:
     cbf: CBFParams
     floor_alpha: Array
     floor_z_min: Array
+    fraction: Array
 
     @classmethod
     def create(
@@ -111,8 +118,8 @@ class FilterParams:
             lag_tau=config.lag_tau_scale * model.lag_tau,
             r_safe=contact_distance + config.margin,
         )
-        floor = (jp.asarray(v, dtype=jp.float32) for v in (config.floor_alpha, config.floor_z_min))
-        return cls(cbf, *floor)
+        values = (config.floor_alpha, config.floor_z_min, config.fraction)
+        return cls(cbf, *(jp.asarray(v, dtype=jp.float32) for v in values))
 
 
 def solve_qp(
@@ -204,9 +211,9 @@ def filter_command(
         vertical: Rule for the vertical acceleration, see `vertical_acc`.
 
     Returns:
-        The safe commands, the filter's activity per world under `FILTER_STATS` and what it did for
-        drawing: the policy's and the safe acceleration, the constrained obstacles and which of
-        their constraints are active.
+        The safe commands, the filter's activity per world under `FILTER_STATS` (but
+        `intervening`, which `CBFFilter` adds) and what it did for drawing: the policy's and the
+        safe acceleration, the constrained obstacles and which of their constraints are active.
     """
     check = check_command(state, action, obstacles, model, params.cbf, order, k)
     acc_policy, constraints = check.acc_cmd, check.constraints
@@ -248,12 +255,16 @@ class CBFFilter(Wrapper):
     reads the state of the running episode. The policy's own action is what the training stores, so
     the probability ratio of PPO stays computed on actions sampled from the policy. Every step
     reports the filter's activity per world in `info["filter"]` and what it did in
-    `info["filter_markers"]`. Without `intervene`, the filter reports what it would do and passes the
-    policy's command on.
+    `info["filter_markers"]`. Without `intervene`, the filter reports what it would do and passes
+    the policy's command on. With `intervene`, it does so too in the worlds outside the share
+    `fraction`: world i of n intervenes where (i + 0.5) / n < fraction, for the whole run, so the
+    policy also learns in the states it reaches by itself. The worlds are alike, so their index
+    decides nothing else.
     """
 
     base: struct.PyTreeNode = struct.field(pytree_node=True)
     params: FilterParams = struct.field(pytree_node=True)
+    world_rank: Array = struct.field(pytree_node=True)  # (i + 0.5) / n of every world i
 
     step: Callable = struct.field(pytree_node=False)
     reset: Callable = struct.field(pytree_node=False)
@@ -274,6 +285,8 @@ class CBFFilter(Wrapper):
         order, k, vertical = config.order, config.n_constraints, config.vertical
         intervene = config.intervene
         params = FilterParams.create(config, model, base.unwrapped.params.contact_distance)
+        n = base.unwrapped.num_envs
+        world_rank = (jp.arange(n, dtype=jp.float32) + 0.5) / n
 
         def reset(
             env: CBFFilter, *, seed: int | None = None, options: dict | None = None
@@ -286,12 +299,31 @@ class CBFFilter(Wrapper):
             safe, stats, markers = filter_command(
                 state, action, obstacles, model, env.params, order, k, vertical
             )
-            command = safe if intervene else action
+            intervening = (env.world_rank < env.params.fraction) & intervene
+            command = jp.where(intervening[:, None], safe, action)
             base_env, (obs, reward, terminated, truncated, info) = env.base.step(env.base, command)
+            stats = stats | {"intervening": intervening.astype(jp.float32)}
             info = info | {"filter": stats, "filter_markers": markers}
             return env.replace(base=base_env), (obs, reward, terminated, truncated, info)
 
-        return cls(base=base, params=params, step=step, reset=reset)
+        return cls(base=base, params=params, world_rank=world_rank, step=step, reset=reset)
+
+
+def check_flown_fraction(config: FilterConfig) -> None:
+    """Refuse a filter that intervenes in only a share of the worlds outside of training.
+
+    Evaluation and simulation fly every world alike, so the filter must intervene in all of them or
+    in none. A run trained with a share keeps it in its configuration; a preset overlay or
+    `--filter.fraction` sets 0 or 1.
+
+    Raises:
+        ValueError: If the filter intervenes with a fraction strictly between 0 and 1.
+    """
+    if config.enabled and config.intervene and 0.0 < config.fraction < 1.0:
+        raise ValueError(
+            f"filter.fraction {config.fraction} intervenes in a share of the worlds, which only "
+            "training uses; fly with 0 or 1, e.g. through a filter overlay or --filter.fraction 1.0"
+        )
 
 
 def has_filter(env: struct.PyTreeNode) -> bool:

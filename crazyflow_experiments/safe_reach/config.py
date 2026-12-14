@@ -47,6 +47,7 @@ OVERLAY_DIR = Path(__file__).parent / "configs"
 # order they were added. A table is added with all of its keys at the time.
 ADDED_KEYS: dict[str, Any] = {
     "filter.intervene": True,
+    "filter.fraction": 1.0,
     "cbf_reward.violation": {
         "weight": 0.0,
         "order": 2,
@@ -63,6 +64,7 @@ ADDED_KEYS: dict[str, Any] = {
     "cbf_reward.intervention": {"weight": 0.0, "sigma": 1.0},
     "ppo.min_std": 0.0,
     "reward.progress": 0.0,
+    "ppo.min_std_decay": "none",
 }
 
 T = TypeVar("T")

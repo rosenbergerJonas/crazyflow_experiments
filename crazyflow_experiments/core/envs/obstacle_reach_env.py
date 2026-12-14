@@ -41,7 +41,7 @@ FAR_AWAY = 10.0  # m, offset of the padding observed in place of missing or hidd
 MARKER_SIZE = 0.04  # m, radius of the start and goal spheres drawn by `render`
 POST_COLOR = np.array([1.0, 0.8, 0.0, 0.4])  # Color of the obstacles drawn by `render`
 # Free camera above the field, looking down at it from the start side
-OVERVIEW_CAMERA = {"lookat": [0.0, 0.0, 1.0], "distance": 5.0, "azimuth": -90.0, "elevation": -60.0}
+OVERVIEW_CAMERA = {"lookat": [0.0, 0.0, 1.0], "distance": 4.3, "azimuth": -90.0, "elevation": -75.0}
 
 
 # region Parameters

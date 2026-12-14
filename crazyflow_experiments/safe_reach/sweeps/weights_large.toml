@@ -1,0 +1,35 @@
+# Larger order-3 violation weights for reward only (fraction 0) and dual (fraction 1), with the
+# fixed noise floor of 0.1. Together with floor_fix (weights 0.12 and 1) the weights 0.12 to 4 are
+# trained with the same code. Questions: where does reward only start to trade reach for safety,
+# and does dual ever learn to brake by itself or only to stay away (state_coverage.py)?
+# Run with
+#     pixi run -e safe-reach python crazyflow_experiments/safe_reach/sweep_train.py run weights_large
+
+[sweep]
+seeds = [0, 1, 2]
+publish = false
+wandb_offline = false
+overlays = ["nominal", "reward_o3", "filter_o3"]
+reference = "weights_w0.5_frac0_minstd0.1"
+
+[evaluate]
+checkpoint = "final"
+episode_seeds = [42, 7]
+n_episodes = 1000
+
+[evaluate.conditions.none]
+# The filter passive: the policy flies without intervention and the filter reports what it would do
+overrides = { "filter.intervene" = false }
+
+# Model mismatch: the policy flies the first-principles dynamics it was not trained in, the passive
+# filter keeps the so_rpy model
+[evaluate.conditions.none_fp]
+overrides = { "filter.intervene" = false, "drone.dynamics" = "first_principles" }
+
+[evaluate.conditions.empty_fp]
+# No random obstacles, only the fence posts: whether the policy can fly first principles at all
+overrides = { "filter.intervene" = false, "drone.dynamics" = "first_principles", "env.n_obstacles" = 0 }
+
+[grids.weights]
+overrides = { "cbf_reward.violation.weight" = [0.5, 2.0, 4.0], "filter.fraction" = [0.0, 1.0], "ppo.min_std" = [0.1] }
+labels = { "cbf_reward.violation.weight" = "w", "filter.fraction" = "frac", "ppo.min_std" = "minstd" }

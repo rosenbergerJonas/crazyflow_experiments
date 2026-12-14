@@ -1,0 +1,39 @@
+# The noise floor since the fix of 2026-12-04: the learned log std is held on the floor after every
+# update instead of sinking below it, where it got no gradient and stayed for the rest of the run.
+# The four settings repeat those of dual_fraction with their names (reward only and dual at the
+# violation weights 0.12 and 1, floor 0.1), so the results compare setting by setting.
+# Run with
+#     pixi run -e safe-reach python crazyflow_experiments/safe_reach/sweep_train.py run floor_fix
+
+[sweep]
+seeds = [0, 1, 2]
+publish = false
+wandb_offline = false
+overlays = ["nominal", "reward_o3", "filter_o3"]
+reference = "dual_w0.12_frac1_minstd0.1"
+
+[evaluate]
+checkpoint = "final"
+episode_seeds = [42, 7]  # The episodes of dual_fraction
+n_episodes = 1000
+
+[evaluate.conditions.none]
+# The filter passive: the policy flies without intervention and the filter reports what it would do
+overrides = { "filter.intervene" = false }
+
+# Model mismatch: the policy flies the first-principles dynamics it was not trained in, the passive
+# filter keeps the so_rpy model
+[evaluate.conditions.none_fp]
+overrides = { "filter.intervene" = false, "drone.dynamics" = "first_principles" }
+
+[evaluate.conditions.empty_fp]
+# No random obstacles, only the fence posts: whether the policy can fly first principles at all
+overrides = { "filter.intervene" = false, "drone.dynamics" = "first_principles", "env.n_obstacles" = 0 }
+
+[grids.dual]
+overrides = { "cbf_reward.violation.weight" = [0.12], "filter.fraction" = [0.0, 1.0], "ppo.min_std" = [0.1] }
+labels = { "cbf_reward.violation.weight" = "w", "filter.fraction" = "frac", "ppo.min_std" = "minstd" }
+
+[grids.weights]
+overrides = { "cbf_reward.violation.weight" = [1.0], "filter.fraction" = [0.0, 1.0], "ppo.min_std" = [0.1] }
+labels = { "cbf_reward.violation.weight" = "w", "filter.fraction" = "frac", "ppo.min_std" = "minstd" }

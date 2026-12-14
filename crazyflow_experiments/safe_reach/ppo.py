@@ -70,7 +70,11 @@ class PPOConfig:
     init_logstd: float
     """Initial log standard deviation of the normalized actions."""
     min_std: float
-    """Lower limit of the standard deviation of the normalized actions, 0 without limit."""
+    """Lower limit of the standard deviation of the normalized actions, 0 without limit. The
+    learned value is held on the limit after every update, so it can rise again."""
+    min_std_decay: Literal["none", "exponential", "cosine"]
+    """Shape in which the limit decays over the run from the initial std, exp(init_logstd), to
+    min_std. With none it stays at min_std."""
 
     def __post_init__(self) -> None:
         """Check the ranges of the hyperparameters."""
@@ -80,6 +84,10 @@ class PPOConfig:
             raise ValueError(f"ppo.max_grad_norm must not be negative, got {self.max_grad_norm}")
         if self.min_std < 0:
             raise ValueError(f"ppo.min_std must not be negative, got {self.min_std}")
+        if self.min_std_decay != "none" and not 0 < self.min_std < math.exp(self.init_logstd):
+            raise ValueError(
+                f"A decaying ppo.min_std must lie in (0, exp(ppo.init_logstd)), got {self.min_std}"
+            )
 
     @property
     def min_logstd(self) -> float:
@@ -137,6 +145,21 @@ def learning_rate(initial: float, update: int, config: Config) -> float:
     """Learning rate after `update` gradient steps of the linear decay."""
     progress = min(update / num_updates(config), 1.0)
     return initial * (1.0 - (1.0 - config.ppo.lr_end_fraction) * progress)
+
+
+def min_logstd(update: Array, config: Config) -> Array:
+    """Lower limit of the log std after `update` gradient steps, -inf without limit.
+
+    Exponential decays the std by the same factor every step, cosine stays longest near both ends.
+    """
+    ppo = config.ppo
+    if ppo.min_std_decay == "none":
+        return jp.asarray(ppo.min_logstd)
+    progress = jp.minimum(update / num_updates(config), 1.0)
+    if ppo.min_std_decay == "exponential":
+        return ppo.init_logstd + (math.log(ppo.min_std) - ppo.init_logstd) * progress
+    start = math.exp(ppo.init_logstd)
+    return jp.log(ppo.min_std + (start - ppo.min_std) * (1.0 + jp.cos(jp.pi * progress)) / 2.0)
 
 
 def make_agent(key: Array, obs_dim: int, act_dim: int, config: Config) -> Agent:
@@ -301,24 +324,36 @@ def compute_gae(rollout: Rollout, gamma: float, gae_lambda: float) -> Rollout:
 
 # region Update
 def update_policy(
-    agent: Agent, rollout: Rollout, key: Array, ppo: PPOConfig
+    agent: Agent, rollout: Rollout, key: Array, ppo: PPOConfig, min_logstd: Array
 ) -> tuple[Agent, Array, dict[str, Array]]:
     """Update actor and critic on the rollout with the clipped PPO objectives.
+
+    An agent with an auxiliary actor loss, e.g. of a state head, provides `logprob_and_aux`
+    (actor params, obs, actions) -> (logprob, entropy, aux loss, aux metrics), which computes both
+    from one forward pass of the actor. The auxiliary loss is added to the actor's loss and its
+    metrics are reported. Such an agent also names the parameters both losses train with `shared`,
+    and the losses report the gradient norm of the policy loss and of the auxiliary loss on them,
+    on the first minibatch before the update: which of the two drives the shared part.
 
     Args:
         agent: The agent to update.
         rollout: Samples of the iteration with advantages and value targets.
         key: Random key of the minibatch shuffling.
         ppo: PPO hyperparameters.
+        min_logstd: Lower limit the learned log std is held on.
 
     Returns:
         The updated agent, the advanced key and the losses averaged over all minibatches.
     """
+    joint = getattr(agent, "logprob_and_aux", None)
 
-    def loss_fn(
-        actor_params: dict, critic_params: dict, batch: Rollout
-    ) -> tuple[Array, dict[str, Array]]:
-        logprob, entropy = agent.get_action_logprob(actor_params, batch.obs, batch.actions)
+    def policy_loss(actor_params: dict, batch: Rollout) -> tuple[Array, Array, dict[str, Array]]:
+        """The clipped policy loss, the auxiliary loss (0 without) and their metrics."""
+        if joint is None:
+            logprob, entropy = agent.get_action_logprob(actor_params, batch.obs, batch.actions)
+            aux, metrics = jp.zeros(()), {}
+        else:
+            logprob, entropy, aux, metrics = joint(actor_params, batch.obs, batch.actions)
         log_ratio = logprob - batch.logprobs
         ratio = jp.exp(log_ratio)
         advantages = batch.advantages
@@ -326,22 +361,38 @@ def update_policy(
             advantages = (advantages - advantages.mean()) / (advantages.std() + 1e-8)
         clipped_ratio = jp.clip(ratio, 1.0 - ppo.clip_coef, 1.0 + ppo.clip_coef)
         pg_loss = jp.mean(jp.maximum(-advantages * ratio, -advantages * clipped_ratio))
+        stats = {
+            "policy": pg_loss,
+            "entropy": jp.mean(entropy),
+            "approx_kl": jp.mean((ratio - 1.0) - log_ratio),
+            "clip_fraction": jp.mean(jp.abs(ratio - 1.0) > ppo.clip_coef),
+        }
+        return pg_loss, aux, metrics | stats
+
+    def loss_fn(
+        actor_params: dict, critic_params: dict, batch: Rollout
+    ) -> tuple[Array, dict[str, Array]]:
+        pg_loss, aux, metrics = policy_loss(actor_params, batch)
         value = agent.get_value(critic_params, batch.obs)
         clipped_value = batch.values + jp.clip(value - batch.values, -ppo.clip_coef, ppo.clip_coef)
         v_loss = 0.5 * jp.mean(
             jp.maximum((value - batch.returns) ** 2, (clipped_value - batch.returns) ** 2)
         )
-        loss = pg_loss - ppo.ent_coef * jp.mean(entropy) + ppo.vf_coef * v_loss
-        return loss, {
-            "policy": pg_loss,
-            "value": v_loss,
-            "entropy": jp.mean(entropy),
-            "approx_kl": jp.mean((ratio - 1.0) - log_ratio),
-            "clip_fraction": jp.mean(jp.abs(ratio - 1.0) > ppo.clip_coef),
-        }
+        loss = pg_loss - ppo.ent_coef * metrics["entropy"] + ppo.vf_coef * v_loss + aux
+        return loss, metrics | {"value": v_loss}
 
     grad_fn = jax.grad(loss_fn, argnums=(0, 1), has_aux=True)
     samples = jax.tree.map(lambda x: x.reshape(-1, *x.shape[2:]), rollout)
+    grad_norms = {}
+    if joint is not None:
+        first = jax.tree.map(lambda x: x[: x.shape[0] // ppo.num_minibatches], samples)
+        params = agent.actor_states.params
+        policy_grads = jax.grad(lambda p: policy_loss(p, first)[0])(params)
+        aux_grads = jax.grad(lambda p: policy_loss(p, first)[1])(params)
+        grad_norms = {
+            "grad_shared_policy": optax.tree.norm(agent.shared(policy_grads)),
+            "grad_shared_aux": optax.tree.norm(agent.shared(aux_grads)),
+        }
 
     def epoch(carry: tuple[Agent, Array], _: None) -> tuple[tuple[Agent, Array], dict]:
         agent, key = carry
@@ -355,8 +406,14 @@ def update_policy(
             (actor_grads, critic_grads), losses = grad_fn(
                 agent.actor_states.params, agent.critic_states.params, batch
             )
+            actor_states = agent.actor_states.apply_gradients(grads=actor_grads)
+            # The actor applies the floor with a maximum, which gives a learned value below it no
+            # gradient. Held on the floor instead, the value rises again when the gradient says so.
+            params = actor_states.params
+            logstd = jp.maximum(params["params"]["actor_logstd"], min_logstd)
+            params = params | {"params": params["params"] | {"actor_logstd": logstd}}
             agent = agent.replace(
-                actor_states=agent.actor_states.apply_gradients(grads=actor_grads),
+                actor_states=actor_states.replace(params=params),
                 critic_states=agent.critic_states.apply_gradients(grads=critic_grads),
             )
             return agent, losses
@@ -365,7 +422,7 @@ def update_policy(
         return (agent, key), losses
 
     (agent, key), losses = jax.lax.scan(epoch, (agent, key), length=ppo.update_epochs)
-    losses = jax.tree.map(jp.mean, losses)
+    losses = jax.tree.map(jp.mean, losses) | grad_norms
     var = jp.var(samples.returns)
     losses["explained_variance"] = 1.0 - jp.var(samples.returns - samples.values) / (var + 1e-8)
     return agent, key, losses
@@ -390,7 +447,8 @@ def make_train_chunk(config: Config) -> Callable:
             env, agent, obs, episode_return, key, config
         )
         rollout = compute_gae(rollout, ppo.gamma, ppo.gae_lambda)
-        agent, key, losses = update_policy(agent, rollout, key, ppo)
+        floor = min_logstd(agent.actor_states.step, config)
+        agent, key, losses = update_policy(agent, rollout, key, ppo, floor)
         logstd = agent.actor_states.params["params"]["actor_logstd"][0]
         logstd = jp.maximum(logstd, ppo.min_logstd)  # The one the actions are drawn with
         metrics |= {"losses": losses, "action_std": jp.exp(logstd)}

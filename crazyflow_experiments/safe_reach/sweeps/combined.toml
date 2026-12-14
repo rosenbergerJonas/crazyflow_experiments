@@ -1,0 +1,26 @@
+# Violation and correction term together, as CBF-RL combines them, for reward only (fraction 0)
+# and dual (fraction 1), with the fixed noise floor of 0.1. The weights stay at or below those that
+# alone are not yet cautious (violation up to 1, correction up to 1, see weights_large and
+# correction), since the two penalties add up. Settings with a good trade-off are the candidates for
+# the fraction step. Run with
+#     pixi run -e safe-reach python crazyflow_experiments/safe_reach/sweep_train.py run combined
+
+[sweep]
+seeds = [0, 1, 2]
+publish = false
+wandb_offline = false
+overlays = ["nominal", "reward_o3", "filter_o3", "intervention"]
+reference = "both_w0.5_c0.5_frac0_minstd0.1"
+
+[evaluate]
+checkpoint = "final"
+episode_seeds = [42, 7]  # The episodes of dual_fraction, floor_fix, weights_large and correction
+n_episodes = 1000
+
+[evaluate.conditions.none]
+# The filter passive: the policy flies without intervention and the filter reports what it would do
+overrides = { "filter.intervene" = false }
+
+[grids.both]
+overrides = { "cbf_reward.violation.weight" = [0.25, 0.5, 1.0], "cbf_reward.intervention.weight" = [0.5, 1.0], "filter.fraction" = [0.0, 1.0], "ppo.min_std" = [0.1] }
+labels = { "cbf_reward.violation.weight" = "w", "cbf_reward.intervention.weight" = "c", "filter.fraction" = "frac", "ppo.min_std" = "minstd" }

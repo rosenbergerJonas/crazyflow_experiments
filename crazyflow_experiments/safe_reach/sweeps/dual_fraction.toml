@@ -1,0 +1,50 @@
+# Dual training with the O3 filter intervening in only a share of the worlds (filter.fraction),
+# the others passive, so the policy also learns in the states it reaches without the filter.
+# Fraction 0 is reward only with a passive filter (as run 025), fraction 1 is plain dual (as 026).
+# Every fraction with and without the noise floor, to see whether min_std changes the answer, and
+# larger violation weights at fraction 0 and 1. Run with
+#     pixi run -e safe-reach python crazyflow_experiments/safe_reach/sweep_train.py run dual_fraction
+
+[sweep]
+seeds = [0, 1, 2]
+publish = false
+wandb_offline = false
+overlays = ["nominal", "reward_o3", "filter_o3"]
+reference = "dual_w0.12_frac1_minstd0.1"
+
+[evaluate]
+checkpoint = "final"
+episode_seeds = [42, 7]
+n_episodes = 1000
+
+[evaluate.conditions.none]
+# The filter passive: the policy flies without intervention and the filter reports what it would do
+overrides = { "filter.intervene" = false }
+
+[evaluate.conditions.O3]
+overlays = ["filter_o3"]
+
+[evaluate.conditions.O3A]
+overlays = ["filter_o3a"]
+
+# O3 and O3A were evaluated before the presets set filter.fraction, with the training fraction of
+# the setting, so below fraction 1 the filter intervened only in that share of the worlds. These
+# two intervene in every world.
+[evaluate.conditions.O3_all]
+overlays = ["filter_o3"]
+overrides = { "filter.fraction" = 1.0 }
+
+[evaluate.conditions.O3A_all]
+overlays = ["filter_o3a"]
+overrides = { "filter.fraction" = 1.0 }
+
+# The order-3 reward at the weight of 025 / 026, the filter intervening in a share of the worlds
+[grids.dual]
+overrides = { "cbf_reward.violation.weight" = [0.12], "filter.fraction" = [0.0, 0.25, 0.5, 0.75, 1.0], "ppo.min_std" = [0.0, 0.1] }
+labels = { "cbf_reward.violation.weight" = "w", "filter.fraction" = "frac", "ppo.min_std" = "minstd" }
+
+# Larger violation weights for reward only (fraction 0) and dual (fraction 1): does dual close the
+# gap to reward only at the same weight, or is a weight of 0.12 just too small for it?
+[grids.weights]
+overrides = { "cbf_reward.violation.weight" = [0.25, 0.5, 1.0], "filter.fraction" = [0.0, 1.0], "ppo.min_std" = [0.0, 0.1] }
+labels = { "cbf_reward.violation.weight" = "w", "filter.fraction" = "frac", "ppo.min_std" = "minstd" }
