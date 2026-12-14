@@ -1,0 +1,32 @@
+# The heading and the speed term of the state actor, each varied with the other one off. Run with
+#     pixi run -e vision python crazyflow_experiments/vision_obstacles/rl/sweep_train.py \
+#         run heading_speed --dry_run
+# Every setting trains every seed and is evaluated under every condition. Overrides take quoted
+# dotted keys of config.toml.
+
+[sweep]
+seeds = [0, 1]
+publish = false        # true: runs of their own number in saves/vision_obstacles/rl/, wandb online
+wandb_offline = false  # Unpublished only: offline wandb runs in the results folder, for `wandb sync`
+overlays = ["steps_40m"] # Applied to every setting before its own
+reference = "base"     # The result tables compare every setting with this one
+
+[evaluate]
+checkpoint = "final"   # Or "best", the checkpoint of the best evaluation during training
+episode_seeds = [0, 1] # 0: the episodes of the training evaluation and the DAgger baseline
+n_episodes = 1024      # The first episode of every world
+
+[evaluate.conditions.trained] # The training environment as it is
+
+[settings.base] # Neither term
+
+# heading_w0.3, heading_w0.6, heading_w1, heading_w2, heading_w3
+[grids.heading]
+overrides = { "reward.heading.weight" = [0.3, 0.6, 1.0, 2.0, 3.0] }
+labels = { "reward.heading.weight" = "w" }
+
+# speed_max0.5, ..., speed_max1.5, the soft speed limit with weight 1
+[grids.speed]
+overlays = ["speed"]
+overrides = { "reward.speed.max_speed" = [0.5, 0.75, 1.0, 1.5] }
+labels = { "reward.speed.max_speed" = "max" }

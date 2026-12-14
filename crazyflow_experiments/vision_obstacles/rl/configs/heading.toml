@@ -1,0 +1,3 @@
+# Keep the camera on the flight direction: the heading term switched on.
+[reward.heading]
+weight = 0.1

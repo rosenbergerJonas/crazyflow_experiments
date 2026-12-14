@@ -110,7 +110,9 @@ def test_poles_appear_in_the_camera_frame(env: VisionObstacleEnv):
     env, _ = env.reset(env, seed=3)
     n_scene = env.data.plugins[SPLATS_KEY].means.shape[0]
     n_pole = env.data.plugins[POLES_KEY][0].shape[0] // PARAMS.n_obstacles
-    slices = tuple((n_scene + k * n_pole, n_scene + (k + 1) * n_pole) for k in range(6))
+    slices = tuple(
+        (n_scene + k * n_pole, n_scene + (k + 1) * n_pole) for k in range(PARAMS.n_obstacles)
+    )
     render = build_render_fn(env.sim, (80, 80), slices)
     # Every drone level at the same place, facing +x, the camera's view along the body x axis
     states = env.data.states.replace(

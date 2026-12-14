@@ -60,9 +60,12 @@ if TYPE_CHECKING:
 
     from crazyflow.sim.data import SimData
     from jax import Array
+    from numpy.typing import NDArray
 
 POLES_KEY = "poles"  # Plugin data of the pole gaussians, one block per obstacle
 POLE_COLOR = np.array([122 / 255, 181 / 255, 29 / 255, 0.6])  # Poles drawn by `render`
+# Free camera of `render` above the room's center, looking down at the flyable space at an angle
+ROOM_CAMERA = {"lookat": [0.25, 0.1, 1.0], "distance": 5.0, "azimuth": -90.0, "elevation": -45.0}
 
 
 class VisionObstacleEnv(VisionReachEnv):
@@ -73,15 +76,32 @@ class VisionObstacleEnv(VisionReachEnv):
     """Horizontal positions of the pole axes in every world, shape (n, n_obstacles, 2)."""
 
     # Non-jittable functions
-    def render(self, world: int = 0) -> None:
-        """Draw the poles and the goal of one world into the MuJoCo viewer and render it."""
+    def render(
+        self, world: int = 0, mode: str = "human", cam_config: dict | None = None
+    ) -> NDArray | None:
+        """Draw the poles and the goal of one world into the MuJoCo viewer and render it.
+
+        MuJoCo draws the collision cylinders, not the splat, so the view shows the geometry the
+        episode ends on. The markers are drawn into an existing viewer, so the first call of a fresh
+        simulation, which opens the viewer, shows the drone alone.
+
+        Args:
+            world: World to render.
+            mode: `"human"` for the interactive viewer, `"rgb_array"` for an offscreen image.
+            cam_config: Camera of the viewer, by default an overview of the room.
+
+        Returns:
+            The image for offscreen modes, None for the interactive viewer.
+        """
         params = self.obstacle_params
+        # One transfer, since indexing JAX arrays on the host dispatches an operation per index
         obstacles, goal = jax.device_get((self.obstacles, self.goal_pos))
         for x, y in obstacles[world]:
             draw_post(self.sim, x, y, params.obstacle_radius, params.obstacle_height, POLE_COLOR)
-        draw_points(self.sim, goal[None, world], rgba=np.array([1.0, 0, 0, 1.0]), size=0.01)
+        draw_points(self.sim, goal[None, world], rgba=np.array([1.0, 0, 0, 1.0]), size=0.04)
         self.sim.data = self.data
-        self.sim.render(world=world)
+        cam_config = ROOM_CAMERA if cam_config is None else cam_config
+        return self.sim.render(mode=mode, world=world, cam_config=cam_config)
 
     @classmethod
     def create(
@@ -103,6 +123,7 @@ class VisionObstacleEnv(VisionReachEnv):
         spawn_low: tuple[float, float, float] = (-1.3, -1.0, 0.2),
         spawn_high: tuple[float, float, float] = (1.8, 1.2, 2.2),
         obstacle_params: ObstacleParams = ObstacleParams(),
+        render_frames: bool = True,
     ) -> VisionObstacleEnv:
         """Create a jittable vision reach environment with obstacles, without render support.
 
@@ -124,6 +145,8 @@ class VisionObstacleEnv(VisionReachEnv):
             spawn_low: Lower corner of the box the drone spawns in.
             spawn_high: Upper corner of the spawn box.
             obstacle_params: Number, size, look and placement of the poles.
+            render_frames: Render the camera frames. Without, the frames stay black, for a policy
+                that does not see them: rendering takes almost all the time of a step.
         """
         jax_device = jax.devices("gpu")[0]
         sim = Sim(
@@ -228,6 +251,8 @@ class VisionObstacleEnv(VisionReachEnv):
 
         def _frame(data: SimData, obstacles: Array, domain: dr.Domain, key: Array) -> Array:
             """Grayscale image of the onboard camera, seen through its randomized mounting."""
+            if not render_frames:
+                return jp.zeros((n_envs, 1, height, width))
             rot = R.from_quat(data.states.quat[:, 0, :])
             # The model carries the mount, so only the per world jitter goes through the pose
             pos = data.states.pos[:, 0, :] + rot.apply(domain.cam_offset)
@@ -340,6 +365,16 @@ class VisionObstacleEnv(VisionReachEnv):
             # 4. reward from the pre-reset state. Rendering it as well would double the cost of a
             # step, and nothing consumes an observation from before the reset.
             reward = jp.zeros_like(done, dtype=jp.float32)
+            # The state the step ended in, which a reset below replaces in the worlds that are done
+            states = data.states
+            final = {
+                "pos": states.pos[:, 0, :],
+                "quat": states.quat[:, 0, :],
+                "vel": states.vel[:, 0, :],
+                "ang_vel": states.ang_vel[:, 0, :],
+                "goal": env.goal_pos,
+                "time": data.core.steps[:, 0] / data.core.freq,
+            }
             drifted = dr.drift_imu(env.domain.imu_bias, drift_key, ranges)
             final_domain = env.domain._replace(imu_bias=drifted)
             # 5. autoreset done worlds in the same step, redrawing their goal, domain and obstacles
@@ -364,7 +399,12 @@ class VisionObstacleEnv(VisionReachEnv):
             )
             ep_steps = (data.core.steps[:, 0] // n_substeps).astype(jp.int32)
             obs = _obs(frame, gyro, accel, goal)
-            info = {"success": success, "crashed_obstacle": hit, "episode_steps": ep_steps}
+            info = {
+                "success": success,
+                "crashed_obstacle": hit,
+                "episode_steps": ep_steps,
+                "final": final,
+            }
             return env, (obs, reward, terminated, truncated, info)
 
         return cls(

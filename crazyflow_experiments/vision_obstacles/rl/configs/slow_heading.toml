@@ -1,0 +1,8 @@
+# The camera on the flight direction at a moderate speed: heading weight 3 with a speed limit of
+# 0.75 m/s, `combo_hd3_max0.75_sw5` of the sweep heading_speed2 (heading 15° mean, 32° p90).
+[reward.heading]
+weight = 3.0
+
+[reward.speed]
+weight = 5.0
+max_speed = 0.75

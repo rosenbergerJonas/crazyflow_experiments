@@ -103,6 +103,10 @@ docstring, so only the cases that deviate are listed here.
   `saves/safe_reach/sweeps/<sweep>/<setting>/`, optionally with offline wandb runs. Results, means and
   a regenerated README (its `## Learnings` kept) go to `results/safe_reach/sweeps/<sweep>/`, and
   `evaluate.py` and `sim.py` take a setting as `<sweep>/<setting>`.
+- `vision_obstacles/rl/sweep_train.py` runs the same sweeps for the vision RL runs, with sweep files
+  in `vision_obstacles/rl/sweeps/` and results in `results/vision_obstacles/rl/sweeps/<sweep>/`.
+  The engine stays in `safe_reach/sweep_train.py`; an experiment plugs in through its
+  `Experiment` class (configuration, runs, training, evaluation and table columns).
 
 **Real drone deployment** requires launching in separate terminals first:
 ```bash
@@ -231,7 +235,8 @@ its candidates, adds the floor barrier and reports its activity in `info["filter
 logs as `filter/*` and evaluation per episode. Its rates, margin and lag are array leaves
 (`FilterParams`), so `set_filter_params` changes them without compiling again. The presets F2, O3
 and O3A are overlays in `safe_reach/configs/`, and with `filter.intervene` off the filter only
-reports what it would do.
+reports what it would do. `filter.fraction` restricts the intervention to a fixed share of the
+worlds (world i of n where (i + 0.5) / n < fraction), the others report only.
 
 `CBFReward` in `cbf/reward.py` sits above the filter and adds three terms: the velocity term on
 the state a step ends in, the violation term on the policy's command in the state it is given in
@@ -245,10 +250,14 @@ are overlay combinations, listed in the safe_reach README.
 function that returns only scalar metrics per iteration. Crashes terminate the return, timeouts are
 bootstrapped with the value of `info["final_obs"]` unless `ppo.bootstrap_truncation` is off.
 `ppo.min_std` floors the action noise in the core `ActorNet` (0 = off, the default), against the
-noise collapse that an intervening filter causes in training (safe_reach README).
+noise collapse that an intervening filter causes in training (safe_reach README), and
+`update_policy` holds the learned log std on the floor, where its gradient stays alive.
+`ppo.min_std_decay` (`exponential`, `cosine`) lets that floor decay from the initial std to
+`min_std` over the run, computed per iteration by `ppo.min_logstd`.
 `train.py` loops over the chunks, logs every iteration to wandb and to
-`results/safe_reach/<run>/train_s<seed>.parquet`, evaluates every `train.eval_interval` steps and
-keeps the final and the best checkpoint per seed. `runs.py` gives
+`results/safe_reach/<run>/train_s<seed>.parquet`, evaluates every `train.eval_interval` steps,
+with a training filter made passive (`train.EVAL_OVERRIDES`) since the policies are meant to fly
+without one, and keeps the final and the best checkpoint per seed. `runs.py` gives
 every training call a run ID, the next free number and its name (`017_dual_aggr`), shared by the
 wandb runs (`017_dual_aggr_s0`, group `017_dual_aggr`), the checkpoints in
 `saves/safe_reach/<run>/s<seed>[_best].ckpt` and the evaluations in `results/safe_reach/<run>/`.
@@ -273,7 +282,30 @@ cylinder, `cylinder_sdf`. The poles are gaussians built once in the pole frame, 
 `env.build_render_fn` appends one block per pole to the scene and moves block k onto pole k of each
 world through the `gaussian_transforms` of `splax.render`. The pole positions stay in the
 environment state as privileged information; the policy sees the poles only in its frames.
-`view.py` flies the expert of `vision/expert.py` among the poles in the splat viewer.
+`view.py` flies the expert of `vision/expert.py` among the poles in the splat viewer, or a policy:
+of `vision/` (`--policy`), a state run (`--state_run`) or a vision run of `rl/` (`--vision_run`,
+in the environment of its configuration with the number of poles changed).
+
+`vision_obstacles/rl/` learns the vision task with safe_reach's PPO (`safe_reach/ppo.py`), configured
+like safe_reach through `rl/config.toml` and overlays in `rl/configs/`. The `actor` key separates the
+runs: the state actor (`StateTask` in `rl/envs.py`) sees 25 state values and runs with the renderer
+switched off (`render_frames=False` of `VisionObstacleEnv.create`), so it trains at the speed of
+safe_reach. Its reward terms are computed on `info["final"]`, the state a step ended in before the
+automatic reset, and it acts in the vision policy's action space, so `rl/policy.py:make_expert` can
+use a trained state policy as an expert. Runs are numbered, stored and logged per actor type:
+`saves/vision_obstacles/rl/<actor>/<run>/`, `results/vision_obstacles/rl/<actor>/<run>/`, wandb
+project `vision-obstacles-rl-<actor>`. The evaluation scores the first episode of 1024 worlds with
+`vision/train.py:score` on the episode seed of the DAgger baseline's evaluation.
+
+The vision actor (overlay `vision`) is asymmetric: `StateTask(frames=True)` observes a dict with
+`actor` (the frame stack as uint8, gyro, accelerometer, goal in the world frame, last command) and
+`critic` (the 25 state values). `rl/agent.py` builds it as core's PPO agent with the baseline's CNN,
+a learned log std and the state head, whose L1 loss enters PPO through the optional
+`logprob_and_aux` hook of `safe_reach/ppo.py:update_policy`, which also logs the gradient norms of
+both losses on the encoder. `checkpoints.interval` keeps intermediate checkpoints
+(`s<seed>_10M.ckpt`, `load_policy(..., step=)`), and `checkpoints.init` (with `init_step`) starts
+every seed from the weights of a trained run of the same actor type, with fresh optimizers, for
+fine-tuning.
 
 Experiments that run on hardware follow the same convention, where `controller.py` wraps the trained
 policy, `deploy.py` flies it and `sim.py` runs it in simulation.

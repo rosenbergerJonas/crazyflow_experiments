@@ -1,0 +1,4 @@
+# Longer runs for the heading and speed terms, which slow the learning down: 25 M steps do not
+# converge with them.
+[train]
+total_steps = 40_000_000

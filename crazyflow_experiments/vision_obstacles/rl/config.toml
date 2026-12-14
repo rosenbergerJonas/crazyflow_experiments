@@ -1,0 +1,90 @@
+actor = "state" # state: the policy sees the simulator state, nothing is rendered; vision: frames
+
+[env] # the task of vision/train.py and its DAgger baseline
+scene = "lab"
+variant = "lab_30k"
+episode_time = 10.0 # s
+goal_radius = 0.2 # m, the drone has to settle within it
+rest_speed = 0.1 # m/s, below it the drone counts as settled, held 0.2 s
+bounds_low = [-1.5, -1.2, 0.1] # m, flyable box, leaving it is a crash
+bounds_high = [2.0, 1.4, 2.3]
+goal_low = [-1.3, -1.0, 0.8] # m
+goal_high = [1.8, 1.2, 1.6]
+spawn_low = [-1.3, -1.0, 0.2] # m, at rest with a random yaw
+spawn_high = [1.8, 1.2, 2.2]
+n_obstacles = 0 # poles per world
+
+[randomization] # the groups of vision/train.py with its spreads, off for M1 and M2
+imu = false
+photometry = false
+pixel = false
+sharpen = false
+shutter = false
+drop = false
+latency = false
+wind = false
+mount = false
+inertial = false
+
+[reward] # task reward terms on the state a step ends in, a weight of 0 switches a term off
+crash = -1.0 # reward of the step that ends in a crash, replaces the other terms
+success_bonus = true # r_max / (1 - gamma) on settling at the goal, which ends the episode
+tilt = 0.08 # weight of -tilt angle in rad
+ang_vel = 0.0 # weight of -|angular velocity|^2, 0.01 when used
+rest = 0.0 # weight of -speed * exp(-(distance / goal_bonus.width)^2)
+[reward.goal] # weight * exp(-scale * distance)
+weight = 1.0
+scale = 0.8 # 1/m, distances reach 4 m in the room
+[reward.goal_bonus] # weight * exp(-(distance / width)^2)
+weight = 1.0
+width = 0.2 # m, the goal radius
+[reward.heading] # -weight * g(speed) * max(|camera axis to velocity angle| - dead_zone, 0)^2
+weight = 0.0
+dead_zone = 25.0 # deg, the horizontal half field of view is 35 deg
+speed_low = 0.2 # m/s, g rises smoothly from 0 here
+speed_high = 0.5 # m/s, to 1 here
+[reward.speed] # -weight * max(speed - max_speed, 0)^2, a soft speed limit
+weight = 0.0
+max_speed = 1.0 # m/s
+
+[ppo] # algorithm and networks, as safe_reach with the noise floor
+gamma = 0.98
+gae_lambda = 0.95
+clip_coef = 0.25
+ent_coef = 0.002
+vf_coef = 0.5
+update_epochs = 8
+num_minibatches = 16
+actor_lr = 2e-3
+critic_lr = 2e-3
+lr_end_fraction = 0.2
+max_grad_norm = 5.0
+normalize_advantages = true
+bootstrap_truncation = true
+activation = "tanh"
+hidden_size = 64
+init_logstd = -1.0
+min_std = 0.1
+min_std_decay = "none"
+
+[train] # size, length and evaluation schedule of a run
+total_steps = 25_000_000
+num_envs = 4096
+num_steps = 16 # steps per world and iteration
+log_interval = 16 # iterations per compiled chunk
+eval_interval = 2_500_000 # environment steps between evaluations
+eval_episodes = 1024 # the first episode of every world, scored as vision/train.py scores it
+device = "gpu"
+
+[checkpoints] # kept besides the final and the best checkpoint
+interval = 0 # environment steps between intermediate checkpoints, 0 keeps none
+init = "" # run whose weights each seed starts from (same seed, fresh optimizer), "" starts fresh
+init_step = 0 # intermediate checkpoint of init at this many steps, 0 takes its final one
+
+[vision] # the vision actor, at the size of the DAgger baseline (vision/train.py)
+features = [48, 96, 192, 192] # channels of the four strided conv layers
+embed_size = 384 # image embedding
+hidden_size = 384 # layer after the embedding joins IMU, goal and command
+stack = 3 # frames per observation
+stride = 4 # steps between the stacked frames, 0.16 s from the oldest to the newest
+state_weight = 1.0 # weight of the state head's L1 loss on pos, rotation, vel, ang_vel

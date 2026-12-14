@@ -1,0 +1,36 @@
+# Second round of the heading and speed terms of the state actor: larger heading weights, a harder
+# speed limit, and heading with a speed limit together. Run with
+#     pixi run -e vision python crazyflow_experiments/vision_obstacles/rl/sweep_train.py \
+#         run heading_speed2 --dry_run
+
+[sweep]
+seeds = [0, 1]
+publish = false
+wandb_offline = false
+overlays = ["steps_40m"]
+reference = "heading_w3" # The choice of heading_speed, trained again
+
+[evaluate]
+checkpoint = "final"
+episode_seeds = [0, 1]
+n_episodes = 1024
+
+[evaluate.conditions.trained]
+
+[settings.heading_w3]
+overrides = { "reward.heading.weight" = 3.0 }
+
+# heading_w5, heading_w10
+[grids.heading]
+overrides = { "reward.heading.weight" = [5.0, 10.0] }
+labels = { "reward.heading.weight" = "w" }
+
+# speed_max0.5_w5, ..., speed_max0.75_w20: whether a larger weight holds the limit
+[grids.speed]
+overrides = { "reward.speed.max_speed" = [0.5, 0.75], "reward.speed.weight" = [5.0, 20.0] }
+labels = { "reward.speed.max_speed" = "max", "reward.speed.weight" = "w" }
+
+# combo_hd2_max0.75_sw5, ..., combo_hd3_max1_sw5
+[grids.combo]
+overrides = { "reward.heading.weight" = [2.0, 3.0], "reward.speed.max_speed" = [0.75, 1.0], "reward.speed.weight" = [5.0] }
+labels = { "reward.heading.weight" = "hd", "reward.speed.max_speed" = "max", "reward.speed.weight" = "sw" }
