@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import math
 import os
 from typing import TYPE_CHECKING
@@ -20,7 +21,9 @@ import jax.numpy as jp  # noqa: E402
 import numpy as np  # noqa: E402
 import polars as pl  # noqa: E402
 
-from crazyflow_experiments.vision_obstacles.rl import policy, train  # noqa: E402
+from crazyflow_experiments.vision import train as vision_train  # noqa: E402
+from crazyflow_experiments.vision.controller import load_checkpoint  # noqa: E402
+from crazyflow_experiments.vision_obstacles.rl import dagger, policy, train  # noqa: E402
 from crazyflow_experiments.vision_obstacles.rl.agent import create_agent  # noqa: E402
 from crazyflow_experiments.vision_obstacles.rl.config import load_config, override  # noqa: E402
 from crazyflow_experiments.vision_obstacles.rl.envs import (  # noqa: E402
@@ -167,3 +170,56 @@ def test_vision_run_logs_the_state_loss_and_keeps_intermediate_checkpoints(
     with pytest.raises(ValueError, match="other networks"):
         smaller = {**VISION_SMOKE, **frozen, "vision.hidden_size": 32}
         train.main(overlays="vision", wandb_enabled=False, **smaller)
+
+
+STATE_SMOKE = {
+    "env.episode_time": 0.2,
+    "train.total_steps": 256,
+    "train.num_envs": 16,
+    "train.num_steps": 8,
+    "train.eval_interval": 256,
+    "train.eval_episodes": 8,
+}
+RANDOMIZE = [f.name for f in dataclasses.fields(vision_train.Args) if "randomize" in f.name]
+DAGGER_SMOKE = {
+    "wandb_enabled": False,
+    "num_envs": 8,
+    "rollout_steps": 10,
+    "epochs": 2,
+    "capacity": 1000,
+    "batch_size": 8,
+    "updates_per_epoch": 10,
+    "eval_envs": 8,
+    "eval_steps": 20,
+    "eval_every": 1,
+} | dict.fromkeys(RANDOMIZE, False)
+
+
+def test_state_policy_teaches_vision_dagger_from_the_command_it_flew(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(policy, "MODEL_DIR", tmp_path / "saves")
+    monkeypatch.setattr(policy, "RECORDINGS_DIR", tmp_path / "results")
+    monkeypatch.setattr(vision_train, "MODEL_DIR", tmp_path / "vision")
+    run = train.main(name="teacher", wandb_enabled=False, **STATE_SMOKE)
+    _, expert = policy.make_expert(run, best=False)
+    label = policy.make_teacher(run)
+
+    args = vision_train.Args(**{k: v for k, v in DAGGER_SMOKE.items() if k != "wandb_enabled"})
+    env = vision_train.build_env(args, 4)
+    env, (obs, _) = env.reset(env, seed=0)
+    flown = jp.tile(jp.array([0.1, -0.2, 0.05, 0.3]), (4, 1))
+    env, (obs, *_) = env.step(env, flown)
+    states = env.unwrapped.data.states
+    state = {k: getattr(states, k)[:, 0, :] for k in ("pos", "quat", "vel", "ang_vel")}
+    wanted = expert(state | {"goal": env.unwrapped.goal_pos}, flown)
+    labels = label(env, obs, jp.zeros_like(flown), jp.zeros(4, bool))
+    assert np.allclose(labels, wanted, atol=1e-6)  # The teacher sees the command flown last
+
+    (tmp_path / "vision").mkdir()
+    history = dagger.main(teacher=run, exp_name="taught", **DAGGER_SMOKE)
+    assert len(history) == DAGGER_SMOKE["epochs"]
+    _, config = load_checkpoint(tmp_path / "vision" / "reach_policy_taught.msgpack")
+    assert config["teacher"] == f"state/{run} s0"
+    with pytest.raises(ValueError, match="teacher"):
+        vision_train.main(expert=label, **DAGGER_SMOKE)

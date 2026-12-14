@@ -1,7 +1,16 @@
 """Train a vision based reach policy by imitating an analytic expert.
 
+The expert labels every visited state through a labeler, by default the analytic expert of
+`expert.py` held to a command rate a drone could follow. `main` also takes another labeler, e.g. a
+trained state policy (`vision_obstacles/rl/dagger.py`), named in `teacher` for the checkpoint.
+
+Every evaluation rewrites `reach_policy_<stem>.msgpack` with the best evaluated weights and
+`reach_policy_<stem>_last.msgpack` with the current ones; `save_every` keeps more along the way.
+`like` starts from the arguments of a trained run, e.g. `--like attitude_250_norand --exp_name new`
+repeats the baseline without randomization under a new name.
+
 Run with
-    pixi run -e vision python crazyflow_experiments/vision/train.py
+    pixi run -e vision python crazyflow_experiments/vision/train.py [--like <stem>] [--<arg> <value>]
 """
 
 import os
@@ -12,7 +21,7 @@ os.environ["XLA_PYTHON_CLIENT_PREALLOCATE"] = "false"
 import functools
 import json
 import logging
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, fields
 from typing import Any, Callable, NamedTuple
 
 import fire
@@ -32,6 +41,7 @@ from crazyflow_experiments.core.envs.vision_reach_env import VisionReachEnv
 from crazyflow_experiments.core.envs.wrappers import ActionDelay, ActionHistory, StackFrames
 from crazyflow_experiments.utils.paths import RESULTS_DIR
 from crazyflow_experiments.vision import MODEL_DIR
+from crazyflow_experiments.vision.controller import load_checkpoint
 from crazyflow_experiments.vision.expert import build_expert, smooth_actions
 from crazyflow_experiments.vision.scenes import splat
 
@@ -45,6 +55,8 @@ class Args:
 
     seed: int = 0
     """seed of the experiment"""
+    like: str = ""
+    """checkpoint stem of a run whose arguments this one starts from, the given ones override them"""
     exp_name: str = "base"
     """checkpoint stem"""
     wandb_enabled: bool = True
@@ -97,6 +109,8 @@ class Args:
     """largest approach speed in m/s the expert asks for"""
     expert_step_scale: float = 0.6
     """fraction of the full position setpoint offset the expert commands, which caps its speed"""
+    teacher: str = ""
+    """name of the labeler passed to `main` in place of the analytic expert, empty for that one"""
     use_imu: bool = True
     """show the inertial channels"""
 
@@ -169,6 +183,8 @@ class Args:
     """steps per evaluation rollout"""
     eval_every: int = 25
     """epochs between evaluations"""
+    save_every: int = 0
+    """epochs between kept checkpoints `<stem>_e<epoch>`, zero for none"""
 
 
 # region Buffer
@@ -243,6 +259,28 @@ def train_epoch(
 
 
 # region Rollouts
+# The expert's action label of every world from the environment, its observation, the previous
+# label and whether the world just reset
+Labeler = Callable[[ActionHistory, dict[str, Array], Array, Array], Array]
+
+
+def analytic_labeler(args: Args) -> Labeler:
+    """The analytic expert of `expert.py`, held to a command rate a drone could follow."""
+    expert = build_expert(
+        args.control,
+        args.yaw_fade,
+        args.expert_brake_gain,
+        args.expert_step_scale,
+        args.expert_speed,
+    )
+
+    def label(env: ActionHistory, obs: dict[str, Array], previous: Array, fresh: Array) -> Array:
+        action = expert(env.unwrapped.data, env.unwrapped.goal_pos)
+        return smooth_actions(action, previous, fresh)
+
+    return label
+
+
 class Step(NamedTuple):
     """What one environment step reports back to the caller of _advance."""
 
@@ -259,7 +297,7 @@ class Step(NamedTuple):
 def _advance(
     env: ActionHistory,
     agent: Agent,
-    expert: Callable[..., Array],
+    expert: Labeler,
     obs: dict[str, Array],
     expert_driven: Array,
     encode: Callable[[dict[str, Array]], dict[str, Array]],
@@ -268,8 +306,7 @@ def _advance(
 ) -> tuple[ActionHistory, Step]:
     """Step the environment once, returning the policy input and both actions at that state."""
     data = env.unwrapped.data
-    goal = env.unwrapped.goal_pos
-    label = smooth_actions(expert(data, goal), previous, fresh)
+    label = expert(env, obs, previous, fresh)
     rot = R.from_quat(data.states.quat[:, 0, :]).as_matrix()
     state = jp.concatenate(
         [
@@ -292,7 +329,7 @@ def _advance(
 def collect(
     env: ActionHistory,
     agent: Agent,
-    expert: Callable[..., Array],
+    expert: Labeler,
     obs: dict[str, Array],
     expert_driven: Array,
     steps: int,
@@ -337,7 +374,7 @@ class Rollout(NamedTuple):
 def evaluate(
     env: ActionHistory,
     agent: Agent,
-    expert: Callable[..., Array],
+    expert: Labeler,
     expert_driven: Array,
     steps: int,
     encode: Callable[[dict[str, Array]], dict[str, Array]],
@@ -477,21 +514,31 @@ def blind_imu(obs: dict[str, Array], use_imu: bool) -> dict[str, Array]:
 
 
 # region Training
-def main(**kwargs: Any) -> list[dict[str, float]]:
-    """Train the policy with expert labeled data and report both metrics."""
+def main(expert: Labeler | None = None, **kwargs: Any) -> list[dict[str, float]]:
+    """Train the policy with expert labeled data and report both metrics.
+
+    Args:
+        expert: Labeler in place of the analytic expert, named by the `teacher` argument.
+        **kwargs: Fields of `Args`.
+
+    Raises:
+        ValueError: If `teacher` does not name a passed labeler, or names one that is not passed.
+    """
     args = Args(**kwargs)
+    if args.like:
+        _, config = load_checkpoint(MODEL_DIR / f"reach_policy_{args.like}.msgpack")
+        # The names stay this run's own, so it cannot overwrite the run it copies
+        own = {"like", "exp_name", "run_name", "teacher"}
+        inherited = {f.name: config[f.name] for f in fields(Args) if f.name in config.keys() - own}
+        args = Args(**(inherited | kwargs))
+    if (expert is None) != (args.teacher == ""):
+        raise ValueError("name a labeler passed in place of the analytic expert in `teacher`")
     key = jax.random.key(args.seed)
     env = build_env(args, args.num_envs)
     eval_env = build_env(args, args.eval_envs)
     env, (obs, _) = env.reset(env, seed=args.seed)
 
-    expert = build_expert(
-        args.control,
-        args.yaw_fade,
-        args.expert_brake_gain,
-        args.expert_step_scale,
-        args.expert_speed,
-    )
+    expert = analytic_labeler(args) if expert is None else expert
     encode = functools.partial(blind_imu, use_imu=args.use_imu)
     policy_obs = encode(obs)
     key, agent_key = jax.random.split(key)
@@ -522,6 +569,12 @@ def main(**kwargs: Any) -> list[dict[str, float]]:
     stem = args.run_name or args.exp_name
     MODEL_DIR.mkdir(parents=True, exist_ok=True)
     progress = MODEL_DIR / f"reach_policy_{stem}.progress.json"
+    path = MODEL_DIR / f"reach_policy_{stem}.msgpack"
+
+    def save(suffix: str, params: Any) -> None:
+        # Save the config with the params to recreate the network etc.
+        checkpoint = {"params": params, "config": config}
+        path.with_stem(path.stem + suffix).write_bytes(serialization.to_bytes(checkpoint))
 
     for epoch_index in range(args.epochs):
         key, splat_key = jax.random.split(key)
@@ -540,6 +593,8 @@ def main(**kwargs: Any) -> list[dict[str, float]]:
         agent, steps = train_epoch(
             agent, buffer, batch_key, args.updates_per_epoch, args.batch_size
         )
+        if args.save_every and epoch_index % args.save_every == 0:
+            save(f"_e{epoch_index}", agent.policy_state.params)  # Numbered like the log
         # Averaged over the last tenth of the epoch, so the reading is not dragged by the start
         recent = {k: float(jp.mean(v[-args.updates_per_epoch // 10 :])) for k, v in steps.items()}
         train_loss = recent["loss"]
@@ -585,6 +640,9 @@ def main(**kwargs: Any) -> list[dict[str, float]]:
         }
         if outcome["success"] > best[0]:
             best = (outcome["success"], epoch_index, agent.policy_state.params)
+        # Written at every evaluation, so a run that stops early still leaves both
+        save("", best[2])
+        save("_last", agent.policy_state.params)
         history.append({"epoch": epoch_index} | metrics)
         progress.write_text(json.dumps(history))
         if args.wandb_enabled:
@@ -597,11 +655,7 @@ def main(**kwargs: Any) -> list[dict[str, float]]:
             f"{train['train/rotation error (deg)']:.1f} deg"
         )
 
-    path = MODEL_DIR / f"reach_policy_{stem}.msgpack"
-    # Save the config with the params to recreate the network etc.
-    checkpoint = {"params": best[2], "config": config}
-    path.write_bytes(serialization.to_bytes(checkpoint))
-    logger.info(f"wrote {path}, best {best[0]:.3f} at epoch {best[1]}")
+    logger.info(f"wrote {path} and its _last, best {best[0]:.3f} at epoch {best[1]}")
     if args.wandb_enabled:
         artifact = wandb.Artifact(f"reach_policy_{stem}", type="model", metadata=config)
         artifact.add_file(str(path))

@@ -12,7 +12,8 @@ results folder `results/vision_obstacles/rl/sweeps/<sweep>/` lists their runs in
 `<actor>/<run>`: a published sweep trains every setting as a numbered run, an unpublished one into
 the run `sweeps/<sweep>/<setting>` of its actor.
 
-A trained state policy can label actions for another policy as an expert, see `make_expert`.
+A trained state policy can label actions for another policy as an expert, see `make_expert`, and
+teach the DAgger training of `vision/train.py`, see `make_teacher` and `dagger.py`.
 """
 
 from __future__ import annotations
@@ -37,6 +38,8 @@ if TYPE_CHECKING:
     from jax import Array
 
     from crazyflow_experiments.core.agents.ppo_agent import Agent
+    from crazyflow_experiments.core.envs.wrappers import ActionHistory
+    from crazyflow_experiments.vision.train import Labeler
 
 RUN_NAME = r"[A-Za-z0-9][A-Za-z0-9_.-]*"
 RUN_ID = re.compile(rf"(\d{{3,}})_({RUN_NAME})")
@@ -179,3 +182,27 @@ def make_expert(
         return agent.mean_action(params, state_obs(state, last_action))
 
     return config, jax.jit(expert)
+
+
+def make_teacher(run: int | str, seed: int = 0, best: bool = False) -> Labeler:
+    """A trained state policy as the labeler of the DAgger training of `vision/train.py`.
+
+    It labels from the true state below the wrappers and the last command flown, the newest of the
+    observation's command history, which is zero after a reset as in the state task. Its labels are
+    not rate limited as the analytic expert's are, since the state policy was trained without that.
+
+    Args:
+        run: Number or ID of the state run.
+        seed: Training seed.
+        best: The checkpoint of the best evaluation instead of the final one.
+    """
+    _, expert = make_expert(run, seed, best)
+
+    def label(env: ActionHistory, obs: dict[str, Array], previous: Array, fresh: Array) -> Array:
+        world = env.unwrapped
+        states = world.data.states
+        state = {k: getattr(states, k)[:, 0, :] for k in ("pos", "quat", "vel", "ang_vel")}
+        last = obs["actions"][:, : previous.shape[-1]]  # Newest first
+        return expert(state | {"goal": world.goal_pos}, last)
+
+    return label

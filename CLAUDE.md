@@ -292,7 +292,9 @@ runs: the state actor (`StateTask` in `rl/envs.py`) sees 25 state values and run
 switched off (`render_frames=False` of `VisionObstacleEnv.create`), so it trains at the speed of
 safe_reach. Its reward terms are computed on `info["final"]`, the state a step ended in before the
 automatic reset, and it acts in the vision policy's action space, so `rl/policy.py:make_expert` can
-use a trained state policy as an expert. Runs are numbered, stored and logged per actor type:
+use a trained state policy as an expert. `rl/dagger.py --teacher <run>` trains `vision/train.py`'s
+DAgger with that policy labelling in place of the analytic expert (`make_teacher`, which hands it
+the true state and the command flown last). Runs are numbered, stored and logged per actor type:
 `saves/vision_obstacles/rl/<actor>/<run>/`, `results/vision_obstacles/rl/<actor>/<run>/`, wandb
 project `vision-obstacles-rl-<actor>`. The evaluation scores the first episode of 1024 worlds with
 `vision/train.py:score` on the episode seed of the DAgger baseline's evaluation.

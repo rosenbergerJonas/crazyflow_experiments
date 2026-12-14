@@ -14,6 +14,8 @@ from tests.conftest import PACKAGE_ROOT, module_requires_env
 
 module_requires_env("vision")
 
+import jax  # noqa: E402
+import numpy as np  # noqa: E402
 import toml  # noqa: E402
 
 from crazyflow_experiments.vision import controller, sim, train  # noqa: E402
@@ -38,6 +40,7 @@ TRAIN_SETTINGS = {
     "eval_envs": 8,
     "eval_steps": 20,
     "eval_every": 1,
+    "save_every": 2,
 }
 
 
@@ -62,6 +65,26 @@ def test_train(trained: tuple[Path, list[dict]]):
     params, config = controller.load_checkpoint(checkpoint)
     assert params, f"{checkpoint.name} holds no policy parameters"
     assert config["exp_name"] == EXP_NAME and config["control"] == "attitude", config
+    kept = sorted(p.name for p in checkpoint.parent.glob(f"reach_policy_{EXP_NAME}*.msgpack"))
+    assert kept == [f"reach_policy_{EXP_NAME}{s}.msgpack" for s in ("", "_e0", "_last")], kept
+    # Epoch 0 is both kept and evaluated, so the best weights are the ones kept
+    best, _ = controller.load_checkpoint(checkpoint)
+    first, _ = controller.load_checkpoint(checkpoint.with_stem(checkpoint.stem + "_e0"))
+    if history[0]["eval/success"] >= history[1]["eval/success"]:
+        assert jax.tree.all(jax.tree.map(np.array_equal, best, first))
+
+
+def test_train_like_a_trained_run(
+    trained: tuple[Path, list[dict]], monkeypatch: pytest.MonkeyPatch
+):
+    """A run started like another takes its arguments under its own name, the given ones win."""
+    checkpoint, _ = trained
+    monkeypatch.setattr(train, "MODEL_DIR", checkpoint.parent)
+    train.main(like=EXP_NAME, exp_name="copy", epochs=1, wandb_enabled=False)
+    _, config = controller.load_checkpoint(checkpoint.with_stem("reach_policy_copy"))
+    copied = {k: v for k, v in config.items() if k in TRAIN_SETTINGS}
+    assert copied == TRAIN_SETTINGS | {"exp_name": "copy", "epochs": 1}, copied
+    assert config["like"] == EXP_NAME, config
 
 
 def test_sim(trained: tuple[Path, list[dict]], monkeypatch: pytest.MonkeyPatch):
